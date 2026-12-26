@@ -56,6 +56,8 @@ def _labels(block: Block) -> list[tuple[int, list[str]]]:
     for i, cell in enumerate(block.cells[:4]):
         if not cell or len(cell) > 160 or not re.search(r"[A-Za-z]{3}", cell):
             continue
+        if i > 0 and out and _NUM_RE.search(cell):
+            continue
         plain = re.sub(r"\([^)]*\)|\[[^\]]*\]|[*†‡^]", " ", cell)
         out.append((i, _stems(plain)))
         head = re.split(r"[,:;(]", plain)[0]
@@ -89,6 +91,8 @@ def _pick_columns(block: Block, label_col: int, plan: QueryPlan, q_set: set[str]
         if hit:
             return hit
     if plan.statement:
+        return []
+    if re.search(r"\b(?:precision|decimal\s+digits|storage\s+size)\b", plan.core, re.I):
         return []
     if _CHANGE_RE.search(plan.core):
         change = [i for i in filled if _CHANGE_RE.search(heads[i]) or "±" in heads[i]]
@@ -127,6 +131,7 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     q_set = set(q)
     neg = set(_stems(plan.negated)) - q_set
     proper = {stem(t.lower()) for t in re.findall(r"(?<![.?!]\s)(?<!^)\b[A-ZÀ-Þ][\w’'-]{2,}", plan.core) for t in tokenize(t)}
+    is_tech_doc = any(h in page.url.lower() for h in ("postgresql.org/", "iana.org/", "peps.python.org/", "rfc-editor.org/"))
     tables: dict[int, list[tuple[Block, tuple[int, int], int, int]]] = {}
     weak: dict[int, list[tuple[Block, tuple[int, int], int, int]]] = {}
     for b in page.blocks:
@@ -142,7 +147,7 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
         for col, lab in _labels(b):
             if len(set(lab) - _GENERIC) == 0 and len(lab) < 2:
                 continue
-            if len(lab) == 1 and not plan.statement and lab[0] not in proper:
+            if len(lab) == 1 and not plan.statement and lab[0] not in proper and not (is_tech_doc and col == 0):
                 if len(lab[0]) >= 3 and (w := _window(lab, q)) and any(_NUM_RE.search(c) for i, c in enumerate(b.cells) if i != col):
                     weak.setdefault(b.table_id, []).append((b, w, 1, col))
                 continue
@@ -331,7 +336,9 @@ def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tup
             continue
         gain /= 1 + len(s) / 420
         if _CONCLUDE_RE.search(s):
-            gain *= 1.35
+            gain *= 2.20
+        if re.search(r"\b(?:plaintiffs?|petitioners?|appellants?|respondents?)\s+contend|\bunder\s+that\s+doctrine\b", s, re.I):
+            gain *= 0.55
         ranked.append((gain, b, i))
     ranked.sort(key=lambda r: -r[0])
     return [(b, i) for _, b, i in ranked[:limit]]
