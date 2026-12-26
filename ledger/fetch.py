@@ -25,6 +25,7 @@ _DYNAMIC_CONTAINER_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_FETCH_RE = re.compile(r"\b(?:fetch\s*\(|XMLHttpRequest\b)", re.IGNORECASE)
+_JS_DOM_WRITE_RE = re.compile(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|appendChild|createElement)\b", re.IGNORECASE)
 _PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]*\btype\s*=\s*[\"']?password[\"']?", re.IGNORECASE)
 _LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in|auth)(?:/|$|\?)", re.IGNORECASE)
 _LOGIN_PROMPT_RE = re.compile(
@@ -148,7 +149,7 @@ def needs_js_render(html: str) -> bool:
         return True
     if _DYNAMIC_CONTAINER_RE.search(html):
         return True
-    if _JS_FETCH_RE.search(html) and vis_len < 450:
+    if _JS_FETCH_RE.search(html) and (vis_len < 600 or _JS_DOM_WRITE_RE.search(html)):
         return True
     return False
 
@@ -163,6 +164,7 @@ class FetchResult:
     rendered_with_js: bool = False
     error_reason: str | None = None
     login_required: bool = False
+    raw_bytes: bytes = b""
 
 
 class Fetcher:
@@ -372,13 +374,20 @@ class Fetcher:
                         )
                     chunks: list[bytes] = []
                     total = 0
+                    is_pdf = "pdf" in content_type.lower() or current_url.lower().endswith(".pdf")
                     async for chunk in resp.aiter_bytes():
                         total += len(chunk)
+                        chunks.append(chunk)
                         if total > self.settings.max_page_bytes:
                             break
-                        chunks.append(chunk)
+                        if not is_pdf and deadline and deadline.remaining() < 1.0:
+                            break
+                    raw_bytes = b"".join(chunks)
                     encoding = resp.encoding or "utf-8"
-                    raw_body = b"".join(chunks).decode(encoding, errors="replace")
+                    if is_pdf:
+                        raw_body = ""
+                    else:
+                        raw_body = raw_bytes.decode(encoding, errors="replace")
                     break
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 return FetchResult(url, current_url, 0, "", "", error_reason="timeout")
@@ -410,6 +419,7 @@ class Fetcher:
             body=raw_body,
             rendered_with_js=rendered,
             login_required=login_req,
+            raw_bytes=raw_bytes,
         )
 
     async def _ensure_browser(self) -> Any:
@@ -487,7 +497,11 @@ class Fetcher:
                     return None
                 page = await ctx.new_page()
                 try:
-                    await page.goto(url, wait_until="networkidle", timeout=int(timeout_s * 1000))
+                    await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_s * 1000))
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=min(1500, int(timeout_s * 400)))
+                    except Exception:
+                        await page.wait_for_timeout(350)
                     # Keep computed styles inline on hidden elements so safety.py can drop them
                     await page.evaluate(
                         """() => {
@@ -505,9 +519,9 @@ class Fetcher:
                 finally:
                     await page.close()
             except Exception:
-                # Crash recovery: reset browser so next call can restart cleanly
-                self._contexts.clear()
-                if self._browser is not None:
+                # Only reset browser if it actually disconnected; never kill in-flight siblings on a single page timeout
+                if self._browser is not None and not self._browser.is_connected():
+                    self._contexts.clear()
                     try:
                         await self._browser.close()
                     except Exception:

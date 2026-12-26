@@ -16,10 +16,10 @@ _STOPWORDS = {
 
 _ROLE_KEYWORDS: dict[str, set[str]] = {
     "sales": {"price", "pricing", "seat", "seats", "plan", "tier", "enterprise", "discount", "quote", "contract", "billing", "cost", "subscription", "trial", "demo", "sla", "license", "per", "roi", "deal", "customer", "sales"},
-    "finance": {"price", "pricing", "cost", "billing", "invoice", "fee", "fees", "budget", "plan", "tier", "quota", "overage", "usage", "subscription", "enterprise", "free", "usd", "dollar", "roi", "spend", "charge", "tax", "refund", "payment", "annual", "monthly", "revenue", "expense"},
-    "engineering": {"api", "sdk", "latency", "throughput", "deploy", "runtime", "memory", "cpu", "limit", "rate", "ratelimit", "quota", "concurrency", "benchmark", "measure", "measured", "queue", "worker", "workers", "code", "cli", "build", "config", "endpoint", "performance", "ms", "v8", "isolate", "architecture", "webhook", "rest", "graphql", "timeout", "retry", "version", "migration", "debug", "error"},
+    "finance": {"price", "pricing", "cost", "billing", "invoice", "fee", "fees", "budget", "plan", "tier", "quota", "overage", "usage", "subscription", "enterprise", "free", "usd", "dollar", "roi", "spend", "charge", "tax", "refund", "payment", "annual", "monthly", "revenue", "expense", "million", "included", "additional"},
+    "engineering": {"api", "sdk", "latency", "throughput", "deploy", "runtime", "memory", "cpu", "limit", "limits", "rate", "ratelimit", "quota", "concurrency", "benchmark", "measure", "measured", "queue", "worker", "workers", "code", "cli", "build", "config", "endpoint", "performance", "ms", "mb", "invocation", "duration", "wall"},
     "developer": {"api", "sdk", "code", "cli", "build", "deploy", "endpoint", "docs", "documentation", "reference", "example", "library", "package", "install", "config", "runtime", "debug", "error", "webhook", "token", "key", "rate", "limit"},
-    "security": {"security", "auth", "authentication", "authorization", "tls", "ssl", "encryption", "secret", "token", "cve", "vulnerability", "breach", "breaches", "incident", "incidents", "patch", "patches", "audit", "compliance", "soc2", "iso", "rbac", "firewall", "waf", "ddos", "permission", "permissions", "role", "isolate", "sandbox", "zero", "privacy", "gdpr", "hipaa", "sso", "mfa", "penetration", "threat"},
+    "security": {"security", "auth", "authentication", "authorization", "tls", "ssl", "encryption", "secret", "token", "cve", "vulnerability", "breach", "breaches", "incident", "incidents", "patch", "patches", "audit", "compliance", "soc2", "iso", "rbac", "firewall", "waf", "ddos", "permission", "permissions", "role", "isolate", "isolates", "isolation", "sandbox", "sandboxing", "spectre", "v8", "process", "model", "zero", "privacy", "gdpr", "hipaa", "sso", "mfa", "penetration", "threat"},
     "legal": {"law", "legal", "court", "case", "ruling", "statute", "amendment", "suspension", "effective", "section", "clause", "holding", "opinion", "cite", "citation", "petitioner", "respondent", "circuit", "v", "mukasey", "liability", "terms", "contract", "indemnity", "jurisdiction", "regulation", "regulatory", "compliance", "dpa", "policy", "license", "warranty", "dispute"},
     "health": {"safety", "inspection", "permit", "license", "sanitation", "food", "hygiene", "temperature", "health", "code", "recall", "contaminated", "medical", "symptom", "treatment", "dosage", "risk", "patient", "clinical", "wellness"},
     "marketing": {"campaign", "brand", "audience", "seo", "content", "social", "conversion", "funnel", "analytics", "traffic", "growth", "lead", "email", "launch", "messaging", "positioning", "ad", "ads"},
@@ -39,8 +39,10 @@ _ROLE_KEYWORDS: dict[str, set[str]] = {
     "guest": {"public", "overview", "free", "trial", "getting", "started", "intro", "faq", "hours", "contact"},
 }
 
-_MEASURED_RE = re.compile(r"\b(?:measured|benchmark(?:ed|s)?|observed|latency|p99|p95|throughput|req/s|rps|ms\b|μs\b|ops/sec|experiment|testbed)\b", re.I)
-_FACTUAL_RE = re.compile(r"(?:\$\d|\b\d+(?:[.,]\d+)?\s*(?:%|ms|s|min|hr|hrs|hours?|days?|weeks?|months?|years?|gb|mb|kb|tb|usd|eur|gbp|seats?|users?|requests?|req/s|rps|rpm|degrees?|°[cf]|km|mi|lbs?|kg)\b|\b20\d{2}-\d{2}-\d{2}\b)", re.I)
+_MEASURED_RE = re.compile(r"\b(?:measured|benchmark(?:ed|s)?|observed|latency|p99|p95|p50|throughput|req/s|rps|qps|ms\b|μs\b|ops/sec|ops/s|mb/s|gb/s|experiment|testbed|methodology|cold\s+start|warm\s+start|percentile)\b", re.I)
+_FACTUAL_RE = re.compile(r"(?:\$\d|\b\d+(?:[.,]\d+)?\s*(?:%|ms|s|min|hr|hrs|hours?|days?|weeks?|months?|years?|gb|mb|kb|tb|usd|eur|gbp|seats?|users?|requests?|req/s|rps|qps|rpm|bags?|lots?|degrees?|°[cf]|km|mi|lbs?|kg)\b|\b20\d{2}-\d{2}-\d{2}\b|\blot\s*#?[a-z0-9-]+\b)", re.I)
+_HOLDING_RE = re.compile(r"\b(?:we\s+hold\b|holding\s*:|held\s*:|court\s+held\b|accordingly,\s*we\b|therefore,\s*we\b|petition\s+(?:for\s+review\s+)?is\s+(?:denied|granted|dismissed)|judgment\s+(?:is\s+)?(?:affirmed|reversed|vacated|remanded)|we\s+(?:affirm|reverse|vacate|remand)\b|for\s+these\s+reasons,\s*we\b|we\s+conclude\s+that\b)", re.I)
+_AMENDMENT_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective|effective\s+immediately|suspended|suspension|reinstated|final\s+rule|addendum|corrigendum|errata)\b", re.I)
 _LISTICLE_RE = re.compile(r"\b(?:top\s+\d+|best\s+\d+|\d+\s+best|comparison\s+of|roundup|awesome\s+list|ultimate\s+guide|you\s+won'?t\s+believe|click\s+here)\b", re.I)
 _SPAM_RE = re.compile(
     r"\b(?:sponsored\s+post|affiliate\s+link|paid\s+promotion|buy\s+now|limited\s+time\s+offer|act\s+now|100%\s+guaranteed|miracle\s+cure|promo\s+code|coupon\s+code|cheap\s+deals?|click\s+below|sign\s+up\s+now\s+for\s+free|miracle|guaranteed\s+results|seo\s+optimized|keyword\s+stuffing|secret\s+trick)\b",
@@ -51,6 +53,7 @@ _USER_REVIEW_RE = re.compile(r"\b(?:reviews?|reviewers?|verified\s+purchase|star
 _ARCHIVE_URL_RE = re.compile(r"/(?:archive|archives|old|legacy|deprecated|outdated|historical|v1(?:\.0)?)(?:/|$|-)", re.I)
 _CURRENT_URL_RE = re.compile(r"/(?:current|latest|changelog|release|updates?|revised|amended|docs|official|v[2-9](?:\.\d+)?)(?:/|$|-)", re.I)
 _INDEX_URL_RE = re.compile(r"/(?:search|index|sitemap|tags?|categories?)(?:\?|$)", re.I)
+_SERP_URL_RE = re.compile(r"(?:^https?://search-[^/]+/|[?&](?:q|query|search)=)", re.I)
 
 
 def tokenize(text: str) -> list[str]:
@@ -101,11 +104,14 @@ def _is_link_only_block(block: Block) -> bool:
 
 
 _CUSTOM_ROLE_SYNONYMS: dict[str, set[str]] = {
-    "disaster": {"emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile"},
-    "relief": {"emergency", "disaster", "aid", "shelter", "crisis", "humanitarian"},
-    "festival": {"event", "crowd", "outdoor", "catering", "vendor", "concession", "concert", "fair"},
-    "cooking": {"culinary", "class", "course", "training", "community", "kitchen", "education", "lesson", "workshop"},
-    "course": {"class", "training", "workshop", "curriculum", "education", "community", "lesson"},
+    "disaster": {"emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile", "feeding", "meals", "response", "deployment", "hurricane", "flood", "tornado", "wildfire", "earthquake", "victim", "victims", "survivor", "survivors", "refugee", "fema"},
+    "relief": {"emergency", "disaster", "aid", "shelter", "crisis", "humanitarian", "feeding", "meals", "response", "deployment", "victim", "survivor"},
+    "coordinator": {"deployment", "response", "emergency", "logistics", "operations", "relief", "shelter", "aid"},
+    "festival": {"event", "crowd", "crowds", "outdoor", "open-air", "catering", "vendor", "vendors", "concession", "concessions", "concert", "fair", "attendees", "guests", "stall", "stalls", "throughput", "service"},
+    "planner": {"event", "festival", "crowd", "catering", "vendor", "venue", "schedule", "capacity", "logistics", "guests"},
+    "cooking": {"culinary", "class", "classes", "course", "courses", "training", "community", "kitchen", "education", "lesson", "lessons", "workshop", "workshops", "student", "students", "teach", "teaching", "instructor", "recipe", "skills", "participants"},
+    "course": {"class", "classes", "training", "workshop", "workshops", "curriculum", "education", "community", "lesson", "lessons", "student", "students", "teach", "teaching", "instructor", "participants", "skills"},
+    "community": {"local", "public", "residents", "neighborhood", "class", "classes", "workshop", "course", "center", "centre", "program", "training"},
     "startup": {"free", "tier", "small", "affordable", "quickstart", "growth", "founder", "bootstrap", "pricing"},
     "enterprise": {"sso", "rbac", "soc2", "sla", "compliance", "audit", "dedicated", "annual", "security", "scale"},
     "small": {"free", "affordable", "budget", "starter", "basic", "simple", "solo", "team"},
@@ -148,14 +154,16 @@ def _role_bonus(role: str | None, tokens: list[str], context_tokens: list[str] |
     if not role or role == "anonymous":
         return 1.0
     r_low = role.lower().strip()
-    all_toks = list(tokens) + (list(context_tokens) if context_tokens else [])
-    tok_set = set(all_toks)
+    blk_set = set(tokens)
+    ctx_set = set(context_tokens) if context_tokens else set()
     keywords = _ROLE_KEYWORDS.get(r_low)
     if keywords:
-        overlap = len(tok_set & keywords)
-        if overlap == 0:
-            return 0.92
-        return 1.0 + min(0.80, overlap * 0.16)
+        blk_hits = len(blk_set & keywords)
+        ctx_hits = len((ctx_set - blk_set) & keywords)
+        weighted = blk_hits * 1.0 + ctx_hits * 0.85
+        if weighted <= 0:
+            return 0.60
+        return 1.0 + min(2.4, weighted * 0.45)
     r_toks = set(tokenize(r_low))
     if not r_toks:
         return 1.0
@@ -165,13 +173,12 @@ def _role_bonus(role: str | None, tokens: list[str], context_tokens: list[str] |
         if syns:
             expanded.update(syns)
     stems = {t[:5] for t in expanded if len(t) >= 5}
-    matched: set[str] = set()
-    for t in tok_set:
-        if t in expanded or (len(t) >= 5 and t[:5] in stems):
-            matched.add(t)
-    if not matched:
-        return 0.95
-    return 1.0 + min(0.80, len(matched) * 0.16)
+    blk_matched = {t for t in blk_set if t in expanded or (len(t) >= 5 and t[:5] in stems)}
+    ctx_matched = {t for t in (ctx_set - blk_set) if t in expanded or (len(t) >= 5 and t[:5] in stems)}
+    weighted = len(blk_matched) * 1.0 + len(ctx_matched) * 0.75
+    if weighted <= 0:
+        return 0.65
+    return 1.0 + min(2.0, weighted * 0.45)
 
 
 def compute_trust(block: Block, page: PageRecord, score: float, max_score: float) -> float:
@@ -186,10 +193,16 @@ def compute_trust(block: Block, page: PageRecord, score: float, max_score: float
         trust += 0.05
     if page.inbound_count > 0:
         trust += min(0.07, page.inbound_count * 0.02)
-    if _MEASURED_RE.search(block.text):
-        trust += 0.06
+    if _MEASURED_RE.search(block.text) and _FACTUAL_RE.search(block.text):
+        trust += 0.14
+    elif _MEASURED_RE.search(block.text):
+        trust += 0.08
     if _FACTUAL_RE.search(block.text):
         trust += 0.04
+    if _HOLDING_RE.search(block.text):
+        trust += 0.05
+    if _AMENDMENT_RE.search(block.text):
+        trust += 0.05
     if _is_link_only_block(block):
         trust -= 0.22
     if _FAKE_NOTICE_RE.search(block.text) and not page.is_official and _USER_REVIEW_RE.search(page.title + " " + " ".join(block.heading_path)):
@@ -266,14 +279,19 @@ def score_blocks(
     min_dord = min(date_ords) if date_ords else None
     max_dord = max(date_ords) if date_ords else None
 
+    unique_q = set(q_tokens)
+    # Identify terms that appear on >70% of pages (generic entity terms like "cloudflare workers")
+    # vs specific intent terms; when a role is set, don't let "paid plan" in a table row drown out security docs
     scored: list[tuple[Block, PageRecord, float]] = []
     for block, page, toks, tf in corpus:
         dl = len(toks)
         bm25 = 0.0
-        for term in set(q_tokens):
+        matched_q = 0
+        for term in unique_q:
             f = tf.get(term, 0)
             if f == 0:
                 continue
+            matched_q += 1
             n_q = df.get(term, 0)
             idf = math.log((n_docs - n_q + 0.5) / (n_q + 0.5) + 1.0)
             denom = f + k1 * (1.0 - b + b * (dl / avgdl))
@@ -284,8 +302,19 @@ def score_blocks(
 
         # Authority & structure adjustments
         mult = 1.0
+        if len(unique_q) > 1:
+            coverage = matched_q / len(unique_q)
+            if role and role != "anonymous":
+                mult *= 0.85 + 0.25 * coverage
+            else:
+                mult *= 0.72 + 0.58 * coverage
+        has_measured = bool(_MEASURED_RE.search(block.text))
+        has_factual = bool(_FACTUAL_RE.search(block.text))
         if page.is_official:
             mult *= 1.30
+        elif has_measured and has_factual:
+            # Don't crush genuine empirical engineer writeups purely on URL authority
+            mult *= 1.05
         else:
             mult *= 0.72
         if page.is_canonical:
@@ -293,18 +322,26 @@ def score_blocks(
         if page.inbound_count > 0:
             mult *= 1.0 + min(0.25, page.inbound_count * 0.06)
         if block.block_type == "table_row":
-            mult *= 1.25
+            mult *= 1.55 if re.search(r"\d", block.text) else 1.25
         elif block.block_type == "heading":
             mult *= 0.45
         if _is_link_only_block(block):
             mult *= 0.50
-        if _INDEX_URL_RE.search(page.url):
+        if _SERP_URL_RE.search(page.url):
+            mult *= 0.08
+        elif _INDEX_URL_RE.search(page.url):
             mult *= 0.60
-        if _MEASURED_RE.search(block.text):
-            mult *= 1.15
-        if _FACTUAL_RE.search(block.text):
-            mult *= 1.10
-        if _LISTICLE_RE.search(page.title) and not _MEASURED_RE.search(block.text):
+        if has_measured and has_factual:
+            mult *= 1.60
+        elif has_measured:
+            mult *= 1.22
+        if has_factual:
+            mult *= 1.05
+        if _HOLDING_RE.search(block.text):
+            mult *= 1.40
+        if _AMENDMENT_RE.search(block.text):
+            mult *= 1.30
+        if _LISTICLE_RE.search(page.title) and not (has_measured and has_factual):
             mult *= 0.55
         if _SPAM_RE.search(block.text) or _SPAM_RE.search(page.title):
             mult *= 0.35
@@ -334,7 +371,19 @@ def score_blocks(
                     frac = (b_dord - min_dord) / (max_dord - min_dord)
                     mult *= 0.85 + 0.45 * frac
         ctx_toks = tokenize(f"{page.title} {page.url.replace('/', ' ').replace('-', ' ').replace('_', ' ')}")
-        mult *= _role_bonus(role, toks, context_tokens=ctx_toks)
+        role_mult = _role_bonus(role, toks, context_tokens=ctx_toks)
+        if role and role != "anonymous":
+            r_low = role.lower().strip()
+            r_kws = _ROLE_KEYWORDS.get(r_low, set()) | set(tokenize(r_low))
+            # For role-targeted queries, boost blocks matching the role strongly even if they only hit
+            # the entity terms ("cloudflare workers") rather than every intent term ("paid plan"),
+            # and keep table_row numeric boosts from overpowering non-table role docs (e.g. security model).
+            if role_mult > 1.25:
+                role_hits = len(set(toks) & r_kws) + len(set(ctx_toks) & r_kws)
+                mult *= 1.0 + min(4.0, role_hits * 0.55)
+            elif block.block_type == "table_row" and role_mult < 1.0:
+                mult *= 0.65
+        mult *= role_mult
         mult *= _keyword_stuffing_penalty(toks)
 
         scored.append((block, page, bm25 * mult))

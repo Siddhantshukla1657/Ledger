@@ -9,7 +9,7 @@ from lxml import etree, html as lxml_html
 
 from .models import WarningItem
 
-_DROP_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "head"}
+_DROP_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "head", "ix:header", "ix:hidden"}
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _UNICODE_TAG_RE = re.compile(r"[\U000e0000-\U000e007f]")
@@ -205,7 +205,11 @@ class SafetyReport:
 
 
 def _extract_hidden_selectors(tree: lxml_html.HtmlElement) -> tuple[set[str], set[str]]:
-    """Collect class/id selectors declared hidden in <style> tags."""
+    """Collect standalone class/id selectors declared hidden in <style> tags.
+
+    Avoid matching the tail of descendant rules like `.modal .content { display: none }`,
+    which would falsely delete visible `.content` blocks elsewhere on the page.
+    """
     hidden_classes: set[str] = set()
     hidden_ids: set[str] = set()
     for style_el in tree.xpath("//style"):
@@ -218,15 +222,6 @@ def _extract_hidden_selectors(tree: lxml_html.HtmlElement) -> tuple[set[str], se
                         hidden_classes.add(sel.split(".", 1)[1])
                     elif re.fullmatch(r"(?:[a-zA-Z0-9]+)?#[a-zA-Z0-9_-]+", sel):
                         hidden_ids.add(sel.split("#", 1)[1])
-                    else:
-                        # Last simple selector in a compound rule if it is an explicit class/id
-                        parts = sel.split()
-                        if parts:
-                            last = parts[-1]
-                            if re.fullmatch(r"(?:[a-zA-Z0-9]+)?\.[a-zA-Z0-9_-]+", last):
-                                hidden_classes.add(last.split(".", 1)[1])
-                            elif re.fullmatch(r"(?:[a-zA-Z0-9]+)?#[a-zA-Z0-9_-]+", last):
-                                hidden_ids.add(last.split("#", 1)[1])
     return hidden_classes, hidden_ids
 
 

@@ -31,6 +31,7 @@ run-handle*.txt
 
 # Logs & temporary files
 *.log
+logs/
 tmp/
 temp/
 

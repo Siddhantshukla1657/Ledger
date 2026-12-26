@@ -38,10 +38,13 @@ _MONTH_YEAR_RE = re.compile(
 _YEAR_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])\b")
 _VERSION_RE = re.compile(r"\b(?:version\s*|v)(\d+(?:\.\d+){0,2})\b", re.IGNORECASE)
 _DEPRECATED_RE = re.compile(
-    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|no longer available|archived|retired|discontinued|end[- ]of[- ]life|eol|suspended|suspension|revoked|withdrawn|prior version|old version|previous version)\b",
+    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|no longer available|archived|retired|discontinued|end[- ]of[- ]life|eol|prior version|old version|previous version)\b",
     re.I,
 )
-_AMENDED_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective|effective\s+immediately)\b", re.I)
+_AMENDED_RE = re.compile(
+    r"\b(?:amended|amendment|revised|updated\s+effective|effective\s+immediately|suspended|suspension|reinstated|final\s+rule|addendum|corrigendum|errata)\b",
+    re.I,
+)
 
 _KEY_VALUE_RE = re.compile(
     r"\b(limit|quota|rate limit|price|cost|fee|fine|penalty|seats?|users?|timeout|retries|max|minimum|min|maximum|fare|schedule|plan|window|size|storage|bandwidth|deadline|days?|hours?|minutes?|seconds?|version|uptime|sla|discount|rate|cap|threshold)\b[^0-9]{0,24}(\$?\d+(?:[.,]\d+)?)",
@@ -49,40 +52,62 @@ _KEY_VALUE_RE = re.compile(
 )
 
 
-def extract_date(text: str) -> str | None:
+def extract_all_dates(text: str) -> list[str]:
+    """Return all normalized ISO dates found in text, preserving discovery order."""
     if not text:
-        return None
-    m = _ISO_DATE_RE.search(text)
-    if m:
-        return m.group(0)
-    m = _SLASH_DATE_RE.search(text)
-    if m:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(iso: str) -> None:
+        if iso not in seen:
+            seen.add(iso)
+            found.append(iso)
+
+    for m in _ISO_DATE_RE.finditer(text):
+        _add(m.group(0))
+    for m in _SLASH_DATE_RE.finditer(text):
         yr, mon, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if 1 <= day <= 31:
-            return f"{yr:04d}-{mon:02d}-{day:02d}"
-    m = _LONG_DATE_RE.search(text)
-    if m:
+            _add(f"{yr:04d}-{mon:02d}-{day:02d}")
+    for m in _LONG_DATE_RE.finditer(text):
         mon = _MONTH_MAP[m.group(1).lower()]
         day = int(m.group(2))
         yr = int(m.group(3))
         if 1 <= day <= 31:
-            return f"{yr:04d}-{mon:02d}-{day:02d}"
-    m = _DMY_DATE_RE.search(text)
-    if m:
+            _add(f"{yr:04d}-{mon:02d}-{day:02d}")
+    for m in _DMY_DATE_RE.finditer(text):
         day = int(m.group(1))
         mon = _MONTH_MAP[m.group(2).lower()]
         yr = int(m.group(3))
         if 1 <= day <= 31:
-            return f"{yr:04d}-{mon:02d}-{day:02d}"
-    m = _MONTH_YEAR_RE.search(text)
-    if m:
-        mon = _MONTH_MAP[m.group(1).lower()]
-        yr = int(m.group(2))
-        return f"{yr:04d}-{mon:02d}-01"
-    m = _YEAR_MONTH_RE.search(text)
-    if m:
-        return f"{m.group(1)}-{m.group(2)}-01"
-    return None
+            _add(f"{yr:04d}-{mon:02d}-{day:02d}")
+    if not found:
+        for m in _MONTH_YEAR_RE.finditer(text):
+            mon = _MONTH_MAP[m.group(1).lower()]
+            yr = int(m.group(2))
+            _add(f"{yr:04d}-{mon:02d}-01")
+        for m in _YEAR_MONTH_RE.finditer(text):
+            _add(f"{m.group(1)}-{m.group(2)}-01")
+    return found
+
+
+def extract_date(text: str, today_override: str | None = None) -> str | None:
+    """Return the latest non-future date in text if any exist, else the first date found."""
+    dates = extract_all_dates(text)
+    if not dates:
+        return None
+    if len(dates) == 1:
+        return dates[0]
+    today = _today(today_override)
+    non_future = [d for d in dates if (_parse_iso(d) or today) <= today]
+    if non_future:
+        return max(non_future)
+    return max(dates)
+
+
+def is_amended_text(text: str) -> bool:
+    return bool(text and _AMENDED_RE.search(text))
 
 
 def extract_version(text: str) -> str | None:

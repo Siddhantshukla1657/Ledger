@@ -66,9 +66,14 @@ def link_priority(url: str, anchor_text: str, query_tokens: set[str]) -> float:
     # Slightly favor changelog / docs / latest / current pages
     bonus = 0.0
     combined = f"{anchor_text} {url}".lower()
-    for kw in ("changelog", "release", "current", "latest", "docs", "pricing", "plan", "limit"):
+    for kw in (
+        "changelog", "release", "current", "latest", "docs", "pricing", "plan", "limit",
+        "recall", "safety", "advisory", "alert", "bulletin", "notice", "official",
+        "amend", "amendment", "suspend", "revised", "updated", "final", "rule", "policy",
+        "benchmark", "measured", "latency", "throughput", "ruling", "opinion", "holding",
+    ):
         if kw in combined:
-            bonus += 0.35
+            bonus += 0.45
     return -(overlap * 2.0 + bonus)
 
 
@@ -118,8 +123,11 @@ class DiscoveryFrontier:
             acct_key = account.cache_key() if (account and account.has_auth()) else ""
             cache_key = (origin, role, acct_key)
             if cache_key in self._sitemap_cache:
-                for found_url in self._sitemap_cache[cache_key]:
+                cached_urls = self._sitemap_cache[cache_key]
+                for found_url in cached_urls:
                     push(found_url, 1, found_url)
+                if not cached_urls and parsed.path.rstrip("/").endswith("/search"):
+                    push(f"{origin}/", 1, origin)
                 continue
 
             # Check robots.txt for sitemap hints (best-effort)
@@ -143,5 +151,7 @@ class DiscoveryFrontier:
                         discovered_urls.append(found_url)
                         push(found_url, 1, found_url)
             self._sitemap_cache[cache_key] = discovered_urls
+            if not discovered_urls and parsed.path.rstrip("/").endswith("/search"):
+                push(f"{origin}/", 1, origin)
 
         return heap, seen

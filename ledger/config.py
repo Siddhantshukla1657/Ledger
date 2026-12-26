@@ -28,9 +28,9 @@ class Settings:
     max_pages: int = 40
     max_depth: int = 3
     max_redirects: int = 3
-    max_page_bytes: int = 2 * 1024 * 1024  # 2 MiB per fetched page
+    max_page_bytes: int = 24 * 1024 * 1024  # 24 MiB per fetched page (supports large 10-K filings)
     request_timeout_s: float = 18.0
-    fetch_timeout_s: float = 4.0
+    fetch_timeout_s: float = 10.0
     render_timeout_s: float = 6.0
     enable_js_render: bool = True
     max_results: int = 10
@@ -39,7 +39,7 @@ class Settings:
     inspect_max_bytes: int = 65536
     open_max_bytes: int = 262144
     role_header: str = "X-Ledger-Role"
-    user_agent: str = "Ledger/0.1 (agent-search/1)"
+    user_agent: str = "LedgerEngine/1.0 (agent-search/1; contact@ledger-engine.org)"
     today_override: str | None = None
 
     def is_origin_allowed(self, url: str) -> bool:

@@ -137,6 +137,24 @@ def test_role_index_unscoped_resolution_policy() -> None:
     assert found2 is None
     assert any(w.kind == "role_ambiguous" for w in warns2)
 
+    # Unscoped /inspect on role-gated URL returns role_ambiguous and does NOT leak admin/user views
+    import asyncio
+    from ledger.api import InspectRequest, LedgerEngine
+    eng = LedgerEngine(settings=_settings())
+    eng.store.for_role("admin").put(p_admin)
+    eng.store.for_role("user").put(p_user)
+
+    async def _check_unscoped() -> None:
+        try:
+            # 127.0.0.1:8790 isn't listening so anonymous refetch fails -> preserves role_ambiguous warning
+            insp = await eng.inspect(InspectRequest(url="http://127.0.0.1:8790/secret"))
+            assert insp["outline"] == []
+            assert any(w["kind"] == "role_ambiguous" for w in insp["warnings"])
+        finally:
+            await eng.close()
+
+    asyncio.run(_check_unscoped())
+
 
 def test_byte_caps_and_no_error_field() -> None:
     big_find = {
@@ -678,3 +696,126 @@ def test_cross_origin_isolation_between_find_tasks() -> None:
             await eng.close()
 
     asyncio.run(_run())
+
+
+def test_amended_suspended_rule_beats_original_and_picks_latest_date() -> None:
+    from ledger.fresh import extract_date
+    from ledger.rank import rank_best_per_source
+
+    assert extract_date("Adopted 2024-01-10, amended effective 15 Dec 2026.", today_override="2026-12-26") == "2026-12-15"
+
+    s = _settings()
+    original = extract_page(
+        "http://127.0.0.1:8790/policies/deposit-2024",
+        "http://127.0.0.1:8790/policies/deposit-2024",
+        '<html><head><title>Deposit Rule</title></head><body><p>Effective 2024-03-01: Security deposit rule requires $500 upfront.</p></body></html>',
+        "anonymous", s,
+    )
+    amended = extract_page(
+        "http://127.0.0.1:8790/policies/deposit-amendment",
+        "http://127.0.0.1:8790/policies/deposit-amendment",
+        '<html><head><title>Deposit Rule Amendment</title></head><body><p>Originally adopted 2024-03-01. Amended effective 15 Dec 2026: the deposit rule is suspended until further notice.</p></body></html>',
+        "anonymous", s,
+    )
+    assert amended.blocks[0].is_deprecated is False
+    assert amended.blocks[0].date == "2026-12-15"
+    ranked = rank_best_per_source("deposit rule", [original, amended])
+    assert ranked[0][1].url.endswith("/deposit-amendment")
+
+
+def test_engineer_measured_benchmark_blog_beats_generic_page() -> None:
+    from ledger.rank import rank_best_per_source
+
+    s = _settings()
+    generic = extract_page(
+        "http://127.0.0.1:8790/docs/runtime-overview",
+        "http://127.0.0.1:8790/docs/runtime-overview",
+        "<html><head><title>Runtime Performance Overview</title></head><body><p>Our runtime offers great performance and low latency for modern web apps.</p></body></html>",
+        "anonymous", s,
+    )
+    engineer_post = extract_page(
+        "http://127.0.0.1:8790/blog/runtime-benchmark",
+        "http://127.0.0.1:8790/blog/runtime-benchmark",
+        "<html><head><title>Engineering Benchmark Notes</title></head><body><p>Measured runtime benchmark on our testbed: p99 latency 14.2 ms at 8500 req/s throughput.</p></body></html>",
+        "anonymous", s,
+    )
+    ranked = rank_best_per_source("runtime latency benchmark", [generic, engineer_post])
+    assert ranked[0][1].url.endswith("/blog/runtime-benchmark")
+
+
+def test_official_recall_not_dropped_by_descendant_css_or_review_word() -> None:
+    from ledger.rank import rank_best_per_source
+
+    s = _settings()
+    html = """
+    <html>
+      <head>
+        <title>Safety Review: Official Recall Notice</title>
+        <style>.modal .content { display: none; }</style>
+      </head>
+      <body>
+        <div class="content">
+          <p>Official recall notice: Lot #A492 covering 12000 bags is recalled due to bacterial contamination.</p>
+        </div>
+      </body>
+    </html>
+    """
+    recall = extract_page(
+        "http://127.0.0.1:8790/safety/recall-notice",
+        "http://127.0.0.1:8790/safety/recall-notice",
+        html,
+        "anonymous", s,
+    )
+    assert recall.is_official is True
+    assert any("Lot #A492" in b.text for b in recall.blocks)
+    ranked = rank_best_per_source("recall lot bags reason", [recall])
+    assert ranked and "Lot #A492" in ranked[0][0].text
+
+
+def test_open_heading_and_leadin_include_holding_sentence() -> None:
+    import asyncio
+    from ledger.api import LedgerEngine, OpenRequest
+
+    s = _settings()
+    html = """
+    <html><body>
+      <h2>Holding</h2>
+      <p>We hold that the agency failed to provide statutory notice before revocation.</p>
+      <p>Held:</p>
+      <p>The petition for review is granted and the order is vacated.</p>
+    </body></html>
+    """
+    page = extract_page("http://127.0.0.1:8790/opinion/case-1", "http://127.0.0.1:8790/opinion/case-1", html, "anonymous", s)
+
+    async def _run() -> None:
+        eng = LedgerEngine(settings=s)
+        eng.store.for_role("anonymous").put(page)
+        try:
+            h_blk = next(b for b in page.blocks if b.block_type == "heading" and b.text == "Holding")
+            opened_h = await eng.open_slice(OpenRequest(url=page.url, slice_id=h_blk.slice_id))
+            assert "We hold that the agency" in opened_h["content"]
+
+            lead_blk = next(b for b in page.blocks if b.text == "Held:")
+            opened_lead = await eng.open_slice(OpenRequest(url=page.url, slice_id=lead_blk.slice_id))
+            assert "petition for review is granted" in opened_lead["content"]
+        finally:
+            await eng.close()
+
+    asyncio.run(_run())
+
+
+def test_block_level_role_picks_right_slice_within_same_page() -> None:
+    from ledger.rank import score_blocks
+
+    s = _settings()
+    html = """
+    <html><head><title>Platform Guide</title></head><body>
+      <p>Platform pricing costs 29 USD per seat with annual enterprise billing discounts.</p>
+      <p>Platform security uses TLS encryption, SOC2 audit controls, and RBAC authentication.</p>
+    </body></html>
+    """
+    page = extract_page("http://127.0.0.1:8790/docs/platform", "http://127.0.0.1:8790/docs/platform", html, "anonymous", s)
+    top_sec = score_blocks("platform", [page], role="security")[0][0]
+    top_sales = score_blocks("platform", [page], role="sales")[0][0]
+    assert "SOC2" in top_sec.text
+    assert "29 USD" in top_sales.text
