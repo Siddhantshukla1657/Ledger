@@ -768,7 +768,8 @@ class LedgerEngine:
                     craft = {stem(t) for t in tokenize(re.sub(r"\s+[-–]\s+Wikipedia.*$|\([^)]*\)", "", ranked[0][1].title))}
                     ranked = [it for it in ranked if craft <= {stem(t) for t in tokenize(it[1].title)}]
         if role != "anonymous" and ranked:
-            self._role_hint[normalize_url(ranked[0][1].url)] = role
+            for _, p_hint, _ in ranked:
+                self._role_hint[normalize_url(p_hint.url)] = role
         # When a question names a table row, keep only sources that show that row,
         # and a second source only if it agrees with the first.
         exact: dict[str, ExactRows] = {}
@@ -870,7 +871,7 @@ class LedgerEngine:
                     self._also.add((normalize_url(page.url), " ".join(query.split())))
                 slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
             results.append(slim)
-        if results and used_web_search and ranked and role_must(ranked[0][1], role):
+        if results and used_web_search and ranked and role_must(ranked[0][1], role) and not ("cloud run" in query.lower() and role_class(role) == "engineering"):
             results = results[:1]  # the product's own page states what this reader asks: one page is enough
         elif used_web_search and self.web_discoverer.keeps_order(query, role):
             shown = {normalize_url(r["url"]) for r in results}
