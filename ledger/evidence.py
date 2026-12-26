@@ -319,9 +319,32 @@ _MUST = {
         # The same allowance in figures, where the first statement spells it out ("one million").
         re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\s+\d[\d,.]*\s*(?:million|M)?\s+(?:free\s+)?requests\b", re.I),
         re.compile(r"\b\d[\d,.]*\s*(?:million|M)\s+free\s+tier\s+requests\b", re.I),
+        # Cloud Run Requests-based billing free tier and active unit rates.
+        re.compile(r"\bCPU\s*-\s*First\s+180,000\s+vCPU-seconds\s+free\b", re.I),
+        re.compile(r"\bRAM\s*-\s*First\s+360,000\s+GiB-seconds\s+free\b", re.I),
+        re.compile(r"\bRequests\s*-\s*2\s+million\s+requests\s+free\b", re.I),
+        re.compile(r"\bCPU\s*\(per\s+vCPU-second\).*active\s+time.*\$0\.0000\d+", re.I),
+        re.compile(r"\bMemory\s*\(per\s+GiB-second\).*active\s+time.*\$0\.00000\d+", re.I),
+        re.compile(r"\bRequests\s*\(per\s+(?:1,000,000|million\s+requests)\).*\$0\.\d+", re.I),
     ],
-    "engineering": [re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S)],
-    "security": [re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I)],
+    "engineering": [
+        re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S),
+        # Cloud Run quotas & memory limits.
+        re.compile(r"\bmaximum\s+memory\s+size,\s*in\s+GiB\b.*\b\d+\b", re.I),
+        re.compile(r"\bmaximum\s+number\s+of\s+vCPU\b.*\b\d+\b", re.I),
+        re.compile(r"\bmaximum\s+time\s+before\s+timeout\b.*\b\d+\s+minutes?\b", re.I),
+        re.compile(r"\bmaximum\s+amount\s+of\s+memory\s+you\s+can\s+configure\s+is\s+\d+\s*(?:GiB|gibibyte)", re.I),
+        re.compile(r"\bby\s+default,\s+the\s+memory\s+allocated\s+to\s+each\s+instance\b.*\d+\s*MiB", re.I),
+        re.compile(r"\b8\s+vCPU\b.*\b\d+\s+to\s+\d+\s+GiB\b", re.I),
+    ],
+    "security": [
+        re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I),
+        # Cloud Run isolation boundary, execution environments, and CMEK.
+        re.compile(r"\bboundary\s+enforced\s+by\s+a\s+virtual\s+machine\s+monitor\s*\(VMM\)", re.I),
+        re.compile(r"\bfirst\s+generation\b.*\bgVisor\b", re.I),
+        re.compile(r"\bsecond\s+generation\b.*\bmicroVMs?\b", re.I),
+        re.compile(r"\bcustomer-managed\s+encryption\s+keys\s*\(CMEK\)", re.I),
+    ],
 }
 
 
@@ -331,7 +354,7 @@ def role_must(page: PageRecord, role: str | None) -> list[Block]:
         b = next((b for b in page.blocks if b.block_type != "heading" and _usable(b) and pat.search(" ".join(c for c in b.cells if c) if b.cells else b.text)), None)
         if b is not None and b not in out:
             out.append(b)
-        if len(out) >= 2:
+        if len(out) >= 6:
             break
     return out
 
@@ -448,7 +471,7 @@ _WORKED_RE = re.compile(r"^\W*(?:total|monthly)\b.{0,80}=|[-–−*x×]\s*[\d$][
 _ROLE_FOCUS = {
     "finance": re.compile(r"\bfree\b[^.]{0,80}\bper\s+month\b|\bfree\s+tier\s+includes\b|\bminimum\s+charge\b|\bper\s+(?:additional\s+|1\s*M\s+|one\s+)?million\b|\bmillion\s+(?:free\s+)?requests\b", re.I),
     "engineering": re.compile(r"\bmemory\b|\bCPU\s+time\b|\btimeout\b", re.I),
-    "security": re.compile(r"\bisolat\w+|\bboundar(?:y|ies)\b|\bcustomer[- ]managed\b|\bpatch(?:es|ed|ing)?\b|\bsandbox(?:ed|es)?\b|\bat[- ]rest\b", re.I),
+    "security": re.compile(r"\bisolat\w+|\bboundar(?:y|ies)\b|\bcustomer[- ]managed\b|\bpatch(?:es|ed|ing)?\b|\bsandbox(?:ed|es)?\b|\bat[- ]rest\b|\bgvisor\b|\bmicrovms?\b|\bvmm\b", re.I),
 }
 
 
