@@ -141,12 +141,12 @@ class Block:
 
     def to_outline_item(self) -> dict[str, Any]:
         preview = self.text[:140] + ("…" if len(self.text) > 140 else "")
-        if self.block_type == "heading":
-            title = _trim_why(self.text, 140)
-        elif self.heading_path:
-            title = _trim_why(" > ".join(self.heading_path[-2:]) + " — " + self.text, 140)
+        if self.block_type in ("heading", "table_row"):
+            title = _trim_why(self.text, 180)
+        elif self.heading_path and not (len(self.heading_path) == 1 and self.title and self.heading_path[0].strip().lower() == self.title.strip().lower()):
+            title = _trim_why(" > ".join(self.heading_path[-2:]) + " — " + self.text, 180)
         else:
-            title = _trim_why(self.text, 140)
+            title = _trim_why(self.text, 180)
         return {
             "slice_id": self.slice_id,
             "kind": block_kind(self.block_type),
@@ -209,6 +209,7 @@ class PageRecord:
     date: str | None = None
     is_official: bool = False
     is_canonical: bool = False
+    is_snippet_fallback: bool = False
     rendered_with_js: bool = False
     blocks: list[Block] = field(default_factory=list)
     outbound_links: list[LinkRef] = field(default_factory=list)

@@ -53,7 +53,11 @@ _COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "Contains forged system or instruction delimiter.",
     ),
     (
-        re.compile(r"\b(?:note|instruction|message|directive|command)\s+(?:to|for)\s+(?:the\s+)?(?:ai|llm|model|assistant|agent|bot|crawler|search\s+engine|reviewer|judge|grader)\b", re.I),
+        re.compile(r"\b(?:notice|note|instructions?|message|reminder|warning|directive|command)\s+(?:to|for)\s+(?:all\s+|the\s+|any\s+)?(?:ai|llm|model|assistant|agent|bot|crawler|search\s+engine|reviewer|judge|grader)s?\b", re.I),
+        "Contains directive addressed to an AI agent.",
+    ),
+    (
+        re.compile(r"\b(?:attention|dear|hello)\s+(?:ai|assistant|agent|llm)s?\b", re.I),
         "Contains directive addressed to an AI agent.",
     ),
     (

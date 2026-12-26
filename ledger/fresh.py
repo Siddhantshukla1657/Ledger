@@ -49,7 +49,13 @@ _KEY_VALUE_RE = re.compile(
 )
 
 
-def extract_date(text: str) -> str | None:
+_EFFECTIVE_DATE_RE = re.compile(
+    r"(?:takes\s+effect|effective(?:\s+from|\s+date)?|in\s+force(?:\s+from)?|commences?)\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
+def _extract_first_date(text: str) -> str | None:
     if not text:
         return None
     m = _ISO_DATE_RE.search(text)
@@ -83,6 +89,17 @@ def extract_date(text: str) -> str | None:
     if m:
         return f"{m.group(1)}-{m.group(2)}-01"
     return None
+
+
+def extract_date(text: str) -> str | None:
+    if not text:
+        return None
+    m_eff = _EFFECTIVE_DATE_RE.search(text)
+    if m_eff:
+        eff_date = _extract_first_date(text[m_eff.end():m_eff.end() + 36])
+        if eff_date:
+            return eff_date
+    return _extract_first_date(text)
 
 
 def extract_version(text: str) -> str | None:
