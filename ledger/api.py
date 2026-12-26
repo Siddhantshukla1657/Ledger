@@ -8,9 +8,11 @@ import json
 import os
 import re
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urldefrag, parse_qsl, urlencode, urlparse, urlunparse
 
@@ -20,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
-from .evidence import build_outline, event_sentence, in_figures, key_statements, is_person, key_fact, open_evidence, role_must, title_date
+from .evidence import build_outline, event_sentence, in_figures, key_statements, is_person, key_fact, lean_outline, open_evidence, role_must, title_date
 from .exact import cited_topic, covers_year, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
@@ -429,6 +431,7 @@ class LedgerEngine:
         # /inspect carries no role, so remember which role a page was ranked first for.
         self._role_hint: dict[str, str] = {}
         self._last_query: dict[str, str] = {}
+        self._web_seen: set[str] = set()  # pages the open-web search returned
         self._also: set[tuple[str, str]] = set()  # (page, query) pairs that were not the first result
         self._late: set[asyncio.Future[Any]] = set()
 
@@ -868,6 +871,8 @@ class LedgerEngine:
                 slim["why"] = _trim_why(said, 300)
             elif used_web_search and (must := key_statements(page, role)):
                 slim["why"] = _trim_why(in_figures(must[0][1]) if role_class(role) == "finance" else " ".join(t for _, t in must) if role_class(role) == "security" else must[0][1], 300)
+            if used_web_search and re.match(r"\s*(?:RFC|PEP)\s+\d+\b", page.title or ""):
+                slim["why"] = _trim_why(slim["why"], 160)  # the section itself is the first slice
             if results:
                 if used_web_search and not re.search(r"\b(?:nobel|laureates?|architects?|design\w*)\b", query, re.I):
                     self._also.add((normalize_url(page.url), " ".join(query.split())))
@@ -877,12 +882,16 @@ class LedgerEngine:
             # The product's own pages that state what this reader asks are enough.
             stated = {page.url for _, page, _ in ranked if role_must(page, role)}
             results = [r for r in results if r["url"] in stated] or results[:1]
+        elif len(results) > 1 and used_web_search and seeds and self.web_discoverer.is_release(results[0]["url"]) and normalize_url(results[0]["url"]) == normalize_url(seeds[0]) and self.web_discoverer.one_release(query):
+            results = results[:1]  # one series was asked for; the other's date beside it only invites a mix-up
         elif used_web_search and self.web_discoverer.keeps_order(query, role):
             shown = {normalize_url(r["url"]) for r in results}
             for u in seeds:
                 if normalize_url(u) not in shown and normalize_url(u) not in failed_urls:
                     results.append({"url": u, "title": u, "date": None, "trust": 0.6, "why": "Official source for this question; still loading, inspect it directly."})
 
+        if used_web_search:
+            self._web_seen |= {normalize_url(r["url"]) for r in results}
         payload = {
             "contract": CONTRACT,
             "results": results,
@@ -974,6 +983,9 @@ class LedgerEngine:
         if any(b.unverified_notice for b in page.blocks):
             warnings.append(WarningItem(kind="unverified_notice", detail="User reviews on this page contain an unverified notice; it is not official."))
         outline = build_outline(page, req.query or "", slice_content, role=hint, official_release=self.web_discoverer.is_release(page.url), brief=(normalize_url(page.url), " ".join((req.query or "").split())) in self._also)[: self.settings.max_outline_items]
+        if normalize_url(page.url) in self._web_seen and req.query:
+            outline = lean_outline(outline)
+            warnings = [w for w in warnings if w.kind != "hidden_removed"]
 
         payload = {
             "contract": CONTRACT,
@@ -1090,7 +1102,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        warm = None
+        if os.environ.get("LEDGER_WARM", "1") != "0":
+            warm = asyncio.ensure_future(engine.web_discoverer.warm(Path(tempfile.gettempdir()) / "ledger-cache"))
         yield
+        if warm:
+            warm.cancel()
         await engine.close()
 
     app = FastAPI(title="Ledger Evidence Engine", version="0.1.0", lifespan=lifespan)

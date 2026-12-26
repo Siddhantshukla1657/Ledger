@@ -382,3 +382,42 @@ def test_lambda_pages_open_on_the_fact_each_reader_asks_for():
     got, text = first_slices("engineering")
     assert [r["url"].rsplit("/", 1)[1] for r in got] == ["configuration-memory.html", "gettingstarted-limits.html"]
     assert "Function memory allocation | 128 MB to 10,240 MB" in text[1] and "between 128 MB and 10,240 MB" in text[0]
+
+
+def test_one_release_asked_one_page_returned():
+    from test_practice_flow import eol
+    page = lambda v, d: f"<title>Go {v} is released! - The Go Programming Language</title><body><h1>Go {v} is released!</h1><p>The Go team</p><p>{d}</p><p>Today the Go team is happy to release Go {v}. You can find its binaries on the download page.</p></body>"
+    web = {"https://endoflife.date/api/v1/products/go/": eol(("1.25", "2025-08-12", False), ("1.24", "2025-02-11", False), ("1.23", "2024-08-13", False)),
+           "https://go.dev/blog/go1.24": page("1.24", "11 February 2025"), "https://go.dev/blog/go1.23": page("1.23", "13 August 2024")}
+    c, _ = app_with(web)
+    urls = lambda q: [r["url"] for r in post(c, "/find", query=q, role=None, freshness=None)["results"]]
+    assert urls("newest Go first stable feature series release as of March 1 2025 official Go blog") == ["https://go.dev/blog/go1.24"]
+    assert urls("previous to newest Go first stable feature series release as of March 1 2025 official Go blog") == ["https://go.dev/blog/go1.23"]
+    assert urls("As of March 1, 2025, on what dates did the two newest Go feature series first become stable? Newest first.") == ["https://go.dev/blog/go1.24", "https://go.dev/blog/go1.23"]
+
+
+def test_holding_that_answers_the_claim_stands_alone():
+    from ledger.exact import plain_holding, split_sentences
+    from types import SimpleNamespace as NS
+    text = ("Consistent with Obleshchenko and Habchy, we hold that there is no constitutional right under the Fifth Amendment to effective assistance of counsel in a removal proceeding. "
+            "Removal proceedings are civil; there is no constitutional right to an attorney, so an alien cannot claim constitutionally ineffective assistance of counsel.")
+    b, other = NS(text=text, position=34), NS(text="The government responds that an alien has no such right.", position=30)
+    picks = [(b, 0), (b, 1), (other, 0)]
+    q = "Rafiyev v. Mukasey, 536 F.3d 853 (8th Cir. 2008) Fifth Amendment right to effective assistance of counsel in removal proceedings"
+    assert plain_holding(None, q, picks) == picks[:2]
+    brown = NS(text='We conclude that in the field of public education the doctrine of "separate but equal" has no place. Separate educational facilities are inherently unequal.', position=1)
+    assert plain_holding(None, "Brown v. Board of Education, 347 U.S. 483 (1954) majority opinion racially segregated public school facilities holding", [(brown, 0), (brown, 1)]) == []
+
+
+def test_open_web_page_lists_only_the_slice_that_answers():
+    pad = "".join(f"<h2>Part {i}</h2><p>Paragraph {i} about caches, proxies and other matters of the protocol, long enough to stand as evidence.</p>" for i in range(12))
+    spec = ("<title>RFC 9110: HTTP Semantics</title><body><h1>HTTP Semantics</h1><h2>203 Non-Authoritative Information</h2>"
+            "<p>The 203 status code indicates that the enclosed content has been modified from that of the origin server's 200 (OK) response by a transforming proxy. Future cache validation requests might only be applicable along the same request path (through the same proxies).</p>"
+            "<h2>Message Transformations</h2><p>A transforming proxy modifies messages. Transformations by a proxy are presumed to be desired.</p>" + "<p>A proxy that transforms messages may convert between image formats to save space or to reduce the amount of traffic on a slow link.</p>" * 9 + pad + "</body>")
+    c, _ = app_with({"https://www.rfc-editor.org/rfc/rfc9110.html": spec})
+    q = "RFC 9110 HTTP semantics proxy transformed success cache validation section"
+    f = post(c, "/find", query=q, role=None, freshness=None)["results"]
+    i = post(c, "/inspect", url=f[0]["url"], query=q)
+    assert len(i["outline"]) == 1 and len(f[0]["why"]) <= 160
+    text = post(c, "/open", url=f[0]["url"], slice_id=i["outline"][0]["slice_id"])["content"]
+    assert "200 (OK)" in text and "same request path (through the same proxies)" in text and "presumed to be desired" not in text

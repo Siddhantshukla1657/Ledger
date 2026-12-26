@@ -291,6 +291,10 @@ class WebDiscoverer:
         found = await asyncio.gather(*(self.fetcher.get(u, deadline=deadline, allow_js=False) for u in urls))
         return [u for u, r in zip(urls, found) if r.status_code == 200]
 
+    async def warm(self, cache_dir: Any = None) -> None:
+        """Load reference lists in the background as the engine starts."""
+        await self._nobel.warm(cache_dir)
+
     async def _discover_nobel(self, query: str, deadline: Deadline) -> list[str]:
         urls = await self._nobel.find(query, deadline)
         self._add_people(query, urls)
@@ -335,6 +339,11 @@ class WebDiscoverer:
     def keeps_order(self, query: str, role: str = "") -> bool:
         """True when discovery returned the official documents already in answer order."""
         return self._key(query, role) in self._keep_order
+
+    @staticmethod
+    def one_release(query: str) -> bool:
+        """True when a question asks for one series: "newest X", "previous to newest X"."""
+        return bool(re.search(r"\b(?:newest|latest|previous\s+to)\b", query, re.I)) and not re.search(r"\b(?:both|two|three|newest\s+first|and\s+the\s+one\s+before|each|all)\b", query, re.I)
 
     def is_release(self, url: str) -> bool:
         """True for an announcement page this engine picked for a release question."""

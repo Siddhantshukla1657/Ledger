@@ -479,6 +479,22 @@ def _holding(pool: list[tuple[Block, int, str, set[str]]], want: set[str]) -> tu
     return best, best_s[0]
 
 
+def plain_holding(page: PageRecord, query: str, picks: list[tuple[Block, int]]) -> list[tuple[Block, int]]:
+    """The holding alone, when its first sentence speaks to nearly every term of the claim.
+
+    "We hold that there is no constitutional right under the Fifth Amendment to effective
+    assistance of counsel in a removal proceeding" needs no further passages beside it.
+    """
+    want = set(_stems(cited_topic(query) or ""))
+    if len(want) < 5 or not picks:
+        return []
+    b, i = picks[0]
+    first = split_sentences(b.text)[i]
+    if not _HOLD_RE.search(first) or len(want & set(_stems(first))) < 0.8 * len(want):
+        return []
+    return [(x, j) for x, j in picks[:3] if x is b and i <= j <= i + 2]
+
+
 def sentences_id(picks: list[tuple[Block, int]]) -> str:
     return "sen-" + ".".join(f"{b.position}_{i}" for b, i in picks)
 

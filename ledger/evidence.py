@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from .exact import cited_topic, deciding_sentences, exact_rows, is_opinion, open_rows, open_sentences, render_rows, render_sentences, sentences_id, table_lines
+from .exact import cited_topic, deciding_sentences, exact_rows, is_opinion, open_rows, open_sentences, plain_holding, render_rows, render_sentences, sentences_id, table_lines
 from .models import Block, PageRecord, _trim_why, block_kind, estimate_tokens
 from .providers import BIO_RE, NAMESAKE_RE, role_class
 from .query import plan_query
@@ -258,6 +258,7 @@ def spec_sections(page: PageRecord, query: str) -> list[Block]:
     """
     want = {stem(t) for t in tokenize(plan_query(query).core)} - {"rfc", "pep"}
     want -= {stem(t) for t in tokenize(page.title or "")}
+    want -= {stem(t) for t in ("enhancement", "proposal")}  # every page of the series says so in its header
     groups: dict[tuple[str, ...], list[Block]] = {}
     for b in page.blocks:
         if b.block_type != "heading" and b.heading_path and _usable(b) and not re.search(r"\b(?:contents|index|references|acknowledg|appendix|collected|registry|registration|changes?\s+from)", " ".join(b.heading_path), re.I):
@@ -287,10 +288,15 @@ def spec_sections(page: PageRecord, query: str) -> list[Block]:
     ranked.sort(key=lambda r: -r[0])
     out: list[Block] = []
     used = 0
+    covered: set[str] = set()
     for score, k in ranked[:3]:
         size = sum(len(b.text) for b in groups[k])
         if out and (score < 0.6 * ranked[0][0] or used + size > SPEC_CHARS):
             continue
+        adds = {t for t in want - covered if bags[k][t]}
+        if out and len(adds) < 2 and size > 1000 and score < 0.95 * ranked[0][0]:
+            continue  # long, and only a stray word more than the better section; a short one is cheap to keep
+        covered |= {t for t in want if bags[k][t]}
         if size > SPEC_CHARS:
             # A long section: the stretch of paragraphs that covers the question best.
             blocks = groups[k]
@@ -307,8 +313,21 @@ def spec_sections(page: PageRecord, query: str) -> list[Block]:
                 lo, hi = min(lo, j), max(hi, j)
             out += blocks[lo : hi + 1]
         else:
-            out += groups[k]
+            out += _core_blocks(groups[k], want)
         used += size
+    return out
+
+
+def _core_blocks(blocks: list[Block], want: set[str]) -> list[Block]:
+    """A section without the tail of a long bare list."""
+    asked = [bool(want & {stem(x) for x in tokenize(b.text)}) for b in blocks]
+    out: list[Block] = []
+    bare = 0
+    for i, b in enumerate(blocks):
+        # "collections.abc.Mapping", "re.Match # typing.Match": one entry of a list, not a statement.
+        bare = bare + 1 if len(b.text) < 90 and not asked[i] and not re.search(r"[.!?:]$", b.text) else 0
+        if bare <= 6:
+            out.append(b)
     return out
 
 
@@ -672,6 +691,13 @@ def slice_title(b: Block) -> str:
     return f"{b.heading_path[-1]} — {b.text}"
 
 
+def lean_outline(outline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """For a page the search itself picked: the slice that answers, under a short title."""
+    if outline and outline[0]["slice_id"].startswith("key-"):
+        return outline  # a single sentence: the wider evidence stays one step away
+    return [{**o, "title": _trim_why(o["title"], 80)} for o in outline[:1]]
+
+
 def build_outline(page: PageRecord, query: str, content_of: Any, role: str | None = None, official_release: bool = False, brief: bool = False) -> list[dict[str, Any]]:
     """Best-evidence slice first, then a few alternatives. Small by design."""
     scored = score_blocks(query, [page], role=role) if (query or "").strip() else []
@@ -730,6 +756,9 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
         if role_class(as_role) and key_statements(page, as_role):
             text = render_key(page, as_role)
             out.append(_item(f"key-{role_class(as_role)[0]}", "section", "Key fact — " + key_statements(page, as_role)[0][1], text))
+        if picks and (told := plain_holding(page, query, picks)):
+            text = render_sentences(page, told)
+            return [_item(sentences_id(told), "section", "Court's own words — " + text.split("\n", 2)[1], text)]
         if picks:
             text = render_sentences(page, picks)
             out.append(_item(f"op-{sentences_id(picks)[4:]}-{evidence_id(chosen)}", "section", "Court's own words — " + text.split("\n", 2)[1], text + "\n" + _without_title(digest, page)))

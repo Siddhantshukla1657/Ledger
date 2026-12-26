@@ -14,6 +14,7 @@ import json
 import math
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlencode, urlparse
 
@@ -35,6 +36,9 @@ async def _json(fetcher: Fetcher, url: str, deadline: Deadline) -> Any:
     if deadline.remaining() < 1.0:
         return None
     res = await fetcher.get(url, deadline=deadline, allow_js=False)
+    if (res.status_code in (0, 429) or res.status_code >= 500) and deadline.remaining() > 4:
+        await asyncio.sleep(0.4)  # a passing fault: ask once more
+        res = await fetcher.get(url, deadline=deadline, allow_js=False)
     if res.status_code != 200 or not res.body:
         return None
     try:
@@ -62,10 +66,37 @@ class NobelPrizes:
     def __init__(self, fetcher: Fetcher) -> None:
         self.fetcher = fetcher
         self._cache: dict[str, list[dict[str, Any]]] = {}
+        self._loading: dict[str, asyncio.Future[list[dict[str, Any]]]] = {}
+        self._dir: Path | None = None
 
     async def _laureates(self, category: str, deadline: Deadline) -> list[dict[str, Any]]:
         if category in self._cache:
             return self._cache[category]
+        # One download per category, shared by every question that needs it. A question that runs out
+        # of time leaves the download running, so the next one finds the list in place.
+        task = self._loading.get(category)
+        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+            task = self._loading[category] = asyncio.ensure_future(self._load(category))
+        saved = self._saved(category)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=min(2.0, deadline.remaining()) if saved else max(0.5, deadline.remaining()))
+        except asyncio.TimeoutError:
+            return saved
+
+    async def _load(self, category: str) -> list[dict[str, Any]]:
+        for wait in (0.0, 0.5, 1.5):
+            await asyncio.sleep(wait)
+            try:
+                items = await self._download(category, Deadline(25))
+            except Exception:
+                items = []
+            if items:
+                self._cache[category] = items
+                self._save(category, items)
+                return items
+        return self._saved(category)
+
+    async def _download(self, category: str, deadline: Deadline) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"limit": 1200}
         if category:
             params["nobelPrizeCategory"] = category
@@ -78,9 +109,32 @@ class NobelPrizes:
             if not batch:
                 break
             items += batch
-        if items:
-            self._cache[category] = items
         return items
+
+    async def warm(self, cache_dir: Path | None = None) -> None:
+        """Fetch the lists when the engine starts, so the first question does not wait for them."""
+        self._dir = cache_dir
+        for category, _ in _NOBEL_CATEGORIES:
+            await self._laureates(category, Deadline(60))
+
+    def _save(self, category: str, items: list[dict[str, Any]]) -> None:
+        if self._dir:
+            try:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._dir / f"nobel-{category or 'all'}.tmp"
+                tmp.write_text(json.dumps(items), encoding="utf-8")
+                tmp.replace(self._dir / f"nobel-{category or 'all'}.json")
+            except OSError:
+                pass
+
+    def _saved(self, category: str) -> list[dict[str, Any]]:
+        """The list as last downloaded, for when the service does not answer."""
+        if not self._dir:
+            return []
+        try:
+            return list(json.loads((self._dir / f"nobel-{category or 'all'}.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return []
 
     async def find(self, query: str, deadline: Deadline) -> list[str]:
         if not re.search(r"\b(?:nobel|laureates?)\b", query, re.I):
