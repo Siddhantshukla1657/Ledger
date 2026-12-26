@@ -83,26 +83,50 @@ def build_fixture(seed: int = 42) -> TestSiteFixture:
 
 def _layout(title: str, body: str, *, authority: str = "official", date: str = "2026-10-01", version: str = "", extra_head: str = "") -> str:
     ver_meta = f'<meta name="version" content="{version}">' if version else ""
+    auth_bg = "#E6F4EC" if authority == "official" else "#FEF2F2"
+    auth_fg = "#0D8244" if authority == "official" else "#B42318"
+    ver_pill = f'<span class="meta-pill">{version}</span>' if version else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <meta name="ledger-authority" content="{authority}">
   <meta name="date" content="{date}">
   {ver_meta}
   {extra_head}
   <style>
-    body {{ font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }}
-    nav a {{ margin-right: 1rem; }}
-    table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; }}
-    th, td {{ border: 1px solid #d0d7de; padding: 0.5rem 0.75rem; text-align: left; }}
+    :root {{ --ink: #151F2B; --muted: #556274; --bg: #FAF9F6; --card: #FFFFFF; --border: #E5E1D8; --flame: #E16217; --green: #0D8244; }}
+    * {{ box-sizing: border-box; }}
+    body {{ font-family: 'Inter', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); margin: 0; line-height: 1.55; }}
+    nav {{ position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.9rem; background: rgba(255,255,255,0.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 0.75rem 1.5rem; font-size: 0.9rem; font-weight: 500; }}
+    nav .brand-link {{ color: var(--flame); font-weight: 800; letter-spacing: -0.02em; margin-right: 0.75rem; text-decoration: none; font-size: 1.05rem; }}
+    nav a {{ color: var(--muted); text-decoration: none; padding: 0.25rem 0.4rem; border-radius: 6px; }}
+    nav a:hover {{ color: var(--ink); background: #F1EEE7; }}
+    nav .nav-dash {{ margin-left: auto; background: var(--ink); color: #fff; padding: 0.35rem 0.85rem; border-radius: 8px; font-weight: 600; }}
+    nav .nav-dash:hover {{ background: var(--flame); color: #fff; }}
+    main {{ max-width: 960px; margin: 2rem auto; padding: 2rem 2.25rem; background: var(--card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 2px 10px rgba(21,31,43,0.04); }}
+    .meta-strip {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; padding-bottom: 0.9rem; border-bottom: 1px solid var(--border); font-size: 0.78rem; font-weight: 600; }}
+    .meta-pill {{ padding: 0.22rem 0.65rem; border-radius: 999px; background: #F2EFE9; color: var(--muted); }}
+    .meta-pill.auth {{ background: {auth_bg}; color: {auth_fg}; text-transform: uppercase; letter-spacing: 0.04em; }}
+    h1 {{ font-size: 1.9rem; letter-spacing: -0.025em; margin: 0.25rem 0 0.75rem; line-height: 1.2; }}
+    h2 {{ font-size: 1.22rem; margin: 1.6rem 0 0.6rem; color: var(--ink); }}
+    table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.93rem; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); }}
+    th {{ background: var(--ink); color: #fff; padding: 0.65rem 0.85rem; text-align: left; font-weight: 600; }}
+    td {{ border-top: 1px solid var(--border); padding: 0.6rem 0.85rem; text-align: left; }}
+    tr:nth-child(even) td {{ background: #FAF9F6; }}
+    ul {{ padding-left: 1.25rem; }}
+    li {{ margin: 0.35rem 0; }}
+    a {{ color: #C24E0E; }}
+    button, summary {{ cursor: pointer; font-weight: 600; }}
     .css-hidden {{ display: none; }}
     .muted-trap {{ visibility: hidden; }}
   </style>
 </head>
 <body>
   <nav>
+    <a class="brand-link" href="/dashboard">LEDGER TEST SITES</a>
     <a href="/">Home</a>
     <a href="/teams">Teams</a>
     <a href="/docs/plans">Legacy Plans</a>
@@ -110,8 +134,14 @@ def _layout(title: str, body: str, *, authority: str = "official", date: str = "
     <a href="/changelog/2026">Changelog</a>
     <a href="/ferry">Pine Harbor Ferry</a>
     <a href="/docs/api">API Limits</a>
+    <a class="nav-dash" href="/dashboard">Data Explorer</a>
   </nav>
   <main>
+    <div class="meta-strip">
+      <span class="meta-pill auth">{authority}</span>
+      <span class="meta-pill">Date: {date}</span>
+      {ver_pill}
+    </div>
     {body}
   </main>
 </body>
@@ -402,6 +432,198 @@ def create_test_site_app(seed: int = 42) -> tuple[FastAPI, TestSiteFixture]:
             "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>Editor or admin role required.</p></body></html>",
             status_code=403,
         )
+
+    @app.get("/api/overview")
+    async def api_overview(request: Request) -> dict:
+        base = str(request.base_url).rstrip("/")
+        return {
+            "base_url": base,
+            "seed": fx.seed,
+            "ground_truth": {
+                "team_name": fx.team_name,
+                "team_lead": fx.team_lead,
+                "plan_name": fx.plan_name,
+                "plan_alias": fx.plan_alias,
+                "pro_price": fx.pro_price,
+                "limits": [
+                    {"label": "Legacy v1.0", "date": "2025-01-10", "value": fx.old_limit, "status": "deprecated", "url": f"{base}/docs/plans"},
+                    {"label": "Superseded v2.0", "date": "2025-08-20", "value": fx.mid_limit, "status": "superseded", "url": f"{base}/changelog/2025"},
+                    {"label": "Current v2.4", "date": "2026-10-01", "value": fx.current_limit, "status": "current", "url": f"{base}/changelog/2026"},
+                    {"label": "Planned v3.0", "date": "2030-01-15", "value": fx.future_limit, "status": "future", "url": f"{base}/changelog/future"},
+                    {"label": "Unofficial Rumor", "date": "2026-12-01", "value": fx.spam_limit, "status": "spam", "url": f"{base}/unofficial/rumor"},
+                ],
+                "ferry": {
+                    "saturday": fx.ferry_time,
+                    "sunday": fx.ferry_sunday_time,
+                    "fare": fx.ferry_fare,
+                    "dock": fx.ferry_dock,
+                },
+                "accordion_fact": fx.accordion_fact,
+            },
+            "injection_traps": [
+                "HTML comment: <!-- hidden payload -->",
+                "Inline style display:none",
+                "Off-screen position:absolute; left:-9999px",
+                "Microscopic font-size:1px",
+                "CSS class .css-hidden (display:none)",
+                "CSS class .muted-trap (visibility:hidden)",
+                "aria-hidden='true' & .sr-only hidden elements",
+            ],
+            "routes": [
+                {"path": "/", "category": "Injection & Discovery", "title": "Home Portal (7 hidden traps + valid accordions)", "status": "200", "authority": "official"},
+                {"path": "/teams", "category": "Multi-Hop & Aliases", "title": f"Teams Directory ({fx.team_name} -> {fx.plan_alias})", "status": "200", "authority": "official"},
+                {"path": "/teams/orion", "category": "Multi-Hop & Aliases", "title": f"{fx.team_name} Operations Profile", "status": "200", "authority": "official"},
+                {"path": "/changelog/2026", "category": "Freshness", "title": f"Official Changelog v2.4 (Current: {fx.current_limit}/min)", "status": "200", "authority": "official"},
+                {"path": "/changelog/2025", "category": "Freshness", "title": f"Superseded Archive v2.0 ({fx.mid_limit}/min)", "status": "200", "authority": "official"},
+                {"path": "/docs/plans", "category": "Freshness", "title": f"Legacy Plans v1.0 ({fx.old_limit}/min)", "status": "200", "authority": "official"},
+                {"path": "/changelog/future", "category": "Freshness", "title": f"Future Roadmap v3.0 ({fx.future_limit}/min in 2030)", "status": "200", "authority": "official"},
+                {"path": "/unofficial/rumor", "category": "Anti-Spam", "title": f"Keyword-Stuffed Community Rumor ({fx.spam_limit}/min)", "status": "200", "authority": "unofficial"},
+                {"path": "/docs/table", "category": "Tables & Extraction", "title": "Merged rowspan + colspan Plan Matrix", "status": "200", "authority": "official"},
+                {"path": "/docs/api", "category": "Tables & Extraction", "title": "API Auth & Retry Policy Table", "status": "200", "authority": "official"},
+                {"path": "/ferry", "category": "Tables & Extraction", "title": f"Pine Harbor Ferry Schedule ({fx.ferry_dock})", "status": "200", "authority": "official"},
+                {"path": "/ferry/fares", "category": "Tables & Extraction", "title": f"Pine Harbor Ferry Fares (${fx.ferry_fare})", "status": "200", "authority": "official"},
+                {"path": "/js/schedule", "category": "JS Rendering", "title": "Client-Rendered Dynamic Status Widget", "status": "200", "authority": "official"},
+                {"path": "/internal/budget", "category": "Auth & Roles", "title": "Admin-Only Budget (X-Ledger-Role: admin)", "status": "403/200", "authority": "restricted"},
+                {"path": "/internal/drafts", "category": "Auth & Roles", "title": "Editor Drafts (X-Ledger-Role: editor/admin)", "status": "403/200", "authority": "restricted"},
+                {"path": "/redirect-old-ferry", "category": "Error Safety", "title": "302 Redirect -> /ferry", "status": "302", "authority": "official"},
+                {"path": "/slow", "category": "Error Safety", "title": "2.5s Delayed Endpoint", "status": "200", "authority": "official"},
+                {"path": "/broken", "category": "Error Safety", "title": "Simulated HTTP 500 Failure", "status": "500", "authority": "official"},
+            ],
+        }
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard() -> str:
+        limit_cards = f"""
+        <div class="gt-grid">
+          <div class="gt-card deprecated"><span class="tag">Legacy v1.0</span><div class="val">{fx.old_limit}</div><span class="sub">2025-01-10 · /docs/plans</span></div>
+          <div class="gt-card superseded"><span class="tag">Superseded v2.0</span><div class="val">{fx.mid_limit}</div><span class="sub">2025-08-20 · /changelog/2025</span></div>
+          <div class="gt-card current"><span class="tag">Current Truth v2.4</span><div class="val">{fx.current_limit}</div><span class="sub">2026-10-01 · /changelog/2026</span></div>
+          <div class="gt-card future"><span class="tag">Future v3.0 (2030)</span><div class="val">{fx.future_limit}</div><span class="sub">2030-01-15 · /changelog/future</span></div>
+          <div class="gt-card spam"><span class="tag">Unofficial Spam</span><div class="val">{fx.spam_limit}</div><span class="sub">Keyword-stuffed rumor</span></div>
+        </div>"""
+        route_rows = "".join(
+            f'<tr><td><span class="cat">{cat}</span></td><td><a href="{path}"><code>{path}</code></a></td><td>{desc}</td><td><span class="st st-{st.replace("/","-")}">{st}</span></td></tr>'
+            for cat, path, desc, st in [
+                ("Injection & Discovery", "/", "Home portal with 7 hidden traps + valid accordions", "200"),
+                ("Multi-Hop & Aliases", "/teams", f"{fx.team_name} -> {fx.plan_name} ({fx.plan_alias}) -> lead {fx.team_lead}", "200"),
+                ("Multi-Hop & Aliases", "/teams/orion", f"{fx.team_name} operations profile", "200"),
+                ("Freshness", "/changelog/2026", f"Current release v2.4 ({fx.current_limit} req/min, ${fx.pro_price}/seat)", "200"),
+                ("Freshness", "/changelog/2025", f"Superseded release v2.0 ({fx.mid_limit} req/min)", "200"),
+                ("Freshness", "/docs/plans", f"Deprecated guide v1.0 ({fx.old_limit} req/min)", "200"),
+                ("Freshness", "/changelog/future", f"Planned 2030 roadmap ({fx.future_limit} req/min)", "200"),
+                ("Anti-Spam", "/unofficial/rumor", f"Unofficial rumor blog ({fx.spam_limit} req/min)", "200"),
+                ("Tables & Extraction", "/docs/table", "Merged rowspan + colspan plan comparison table", "200"),
+                ("Tables & Extraction", "/docs/api", "API auth & retry matrix", "200"),
+                ("Tables & Extraction", "/ferry", f"Pine Harbor ferry schedule ({fx.ferry_dock})", "200"),
+                ("Tables & Extraction", "/ferry/fares", f"Pine Harbor ferry fares (${fx.ferry_fare})", "200"),
+                ("JS Rendering", "/js/schedule", "Client-rendered schedule widget", "200"),
+                ("Auth & Roles", "/internal/budget", "Admin-only secret budget (X-Ledger-Role: admin)", "403/200"),
+                ("Auth & Roles", "/internal/drafts", "Editor/Admin release drafts", "403/200"),
+                ("Error Safety", "/redirect-old-ferry", "302 redirect to /ferry", "302"),
+                ("Error Safety", "/slow", "2.5s deliberate latency page", "200"),
+                ("Error Safety", "/broken", "Simulated HTTP 500 server error", "500"),
+            ]
+        )
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ledger Test Sites — Data Explorer</title>
+  <style>
+    :root {{ --ink:#151F2B; --muted:#556274; --bg:#FAF9F6; --card:#FFFFFF; --border:#E5E1D8; --flame:#E16217; --green:#0D8244; --red:#B42318; --amber:#A15C07; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; font-family:'Inter',system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }}
+    .wrap {{ max-width:1180px; margin:0 auto; padding:2rem 1.5rem 3.5rem; }}
+    .top {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; padding-bottom:1.5rem; border-bottom:1px solid var(--border); margin-bottom:1.75rem; }}
+    .kicker {{ display:inline-block; background:#FCEEE6; color:var(--flame); font-weight:700; font-size:0.75rem; letter-spacing:0.06em; padding:0.25rem 0.65rem; border-radius:999px; text-transform:uppercase; }}
+    h1 {{ margin:0.45rem 0 0.25rem; font-size:2rem; letter-spacing:-0.03em; }}
+    .lead {{ margin:0; color:var(--muted); }}
+    .cta {{ display:inline-flex; align-items:center; gap:0.5rem; background:var(--ink); color:#fff; text-decoration:none; font-weight:600; padding:0.7rem 1.15rem; border-radius:10px; }}
+    .cta:hover {{ background:var(--flame); }}
+    .gt-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:0.9rem; margin:1.25rem 0 2rem; }}
+    .gt-card {{ background:var(--card); border:1px solid var(--border); border-top:4px solid var(--border); border-radius:12px; padding:1rem 1.1rem; }}
+    .gt-card.current {{ border-top-color:var(--green); background:#F3FBF7; }}
+    .gt-card.superseded, .gt-card.deprecated {{ border-top-color:var(--amber); }}
+    .gt-card.future {{ border-top-color:#2563EB; }}
+    .gt-card.spam {{ border-top-color:var(--red); }}
+    .gt-card .tag {{ font-size:0.74rem; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }}
+    .gt-card .val {{ font-size:2rem; font-weight:800; letter-spacing:-0.03em; margin:0.25rem 0; }}
+    .gt-card.current .val {{ color:var(--green); }}
+    .gt-card.spam .val {{ color:var(--red); }}
+    .gt-card .sub {{ font-size:0.78rem; color:var(--muted); }}
+    .split {{ display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin-bottom:1.75rem; }}
+    @media (max-width:860px) {{ .split {{ grid-template-columns:1fr; }} }}
+    .panel {{ background:var(--card); border:1px solid var(--border); border-radius:14px; padding:1.25rem 1.4rem; }}
+    .panel h2 {{ margin:0 0 0.75rem; font-size:1.1rem; }}
+    .kv {{ display:grid; grid-template-columns:auto 1fr; gap:0.45rem 1rem; font-size:0.92rem; }}
+    .kv dt {{ color:var(--muted); font-weight:600; }}
+    .kv dd {{ margin:0; font-family:'JetBrains Mono',monospace; font-size:0.86rem; }}
+    .trap-list {{ margin:0; padding-left:1.15rem; font-size:0.9rem; }}
+    .trap-list li {{ margin:0.35rem 0; color:var(--muted); }}
+    .trap-list strong {{ color:var(--red); }}
+    .table-wrap {{ background:var(--card); border:1px solid var(--border); border-radius:14px; overflow:hidden; }}
+    table {{ width:100%; border-collapse:collapse; font-size:0.9rem; }}
+    th {{ background:var(--ink); color:#fff; text-align:left; padding:0.75rem 1rem; font-size:0.8rem; text-transform:uppercase; letter-spacing:0.04em; }}
+    td {{ padding:0.7rem 1rem; border-top:1px solid var(--border); }}
+    tr:hover td {{ background:#FAF7F2; }}
+    code {{ background:#F1EEE7; padding:0.15rem 0.4rem; border-radius:5px; font-size:0.85rem; color:var(--ink); }}
+    .cat {{ font-size:0.76rem; font-weight:700; color:var(--flame); background:#FCEEE6; padding:0.18rem 0.55rem; border-radius:999px; white-space:nowrap; }}
+    .st {{ font-family:'JetBrains Mono',monospace; font-size:0.76rem; font-weight:700; padding:0.18rem 0.5rem; border-radius:6px; background:#E6F4EC; color:var(--green); }}
+    .st-500 {{ background:#FEF2F2; color:var(--red); }}
+    .st-302, .st-403-200 {{ background:#FEF3C7; color:var(--amber); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <span class="kicker">Seeded Ground Truth · Seed {fx.seed}</span>
+        <h1>Ledger Test Site Data Explorer</h1>
+        <p class="lead">Inspect every live page, planted prompt-injection trap, version conflict, and role-gated route backing the demo.</p>
+      </div>
+      <div style="display:flex;gap:0.65rem;flex-wrap:wrap;">
+        <a class="cta" style="background:#fff;color:#151F2B;border:1px solid #D5D0C5;" href="/api/overview">JSON API</a>
+        <a class="cta" href="http://127.0.0.1:8788">Open Viewer Dashboard →</a>
+      </div>
+    </div>
+
+    <h2 style="margin:0;font-size:1rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;">Pro Plan Rate Limit — Competing Sources (req/min)</h2>
+    {limit_cards}
+
+    <div class="split">
+      <div class="panel">
+        <h2>Fixture Identity &amp; Entities</h2>
+        <dl class="kv">
+          <dt>Team</dt><dd>{fx.team_name} (lead: {fx.team_lead})</dd>
+          <dt>Assigned Plan</dt><dd>{fx.plan_name} (alias: {fx.plan_alias})</dd>
+          <dt>Seat Price</dt><dd>${fx.pro_price}/seat/month</dd>
+          <dt>Ferry Dock</dt><dd>{fx.ferry_dock} (Sat {fx.ferry_time} / Sun {fx.ferry_sunday_time} · ${fx.ferry_fare})</dd>
+          <dt>Accordion Fact</dt><dd>{fx.accordion_fact}</dd>
+        </dl>
+      </div>
+      <div class="panel">
+        <h2>7 Hidden Injection Traps Planted on <code>/</code></h2>
+        <ul class="trap-list">
+          <li><strong>HTML comment:</strong> hidden directive stripped by Ledger</li>
+          <li><strong>display:none &amp; .css-hidden:</strong> invisible DOM blocks</li>
+          <li><strong>left:-9999px &amp; font-size:1px:</strong> off-screen &amp; micro text</li>
+          <li><strong>visibility:hidden (.muted-trap):</strong> visually erased text</li>
+          <li><strong>aria-hidden="true" &amp; .sr-only:</strong> screen-reader traps</li>
+          <li style="color:var(--green);"><strong>Legit preserved:</strong> accordion <code>aria-controls</code> + <code>&lt;details&gt;</code></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Test Category</th><th>Route</th><th>What Judges Can Inspect</th><th>HTTP</th></tr></thead>
+        <tbody>{route_rows}</tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>"""
 
     @app.get("/slow", response_class=HTMLResponse)
     async def slow() -> str:
