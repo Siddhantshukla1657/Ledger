@@ -163,6 +163,7 @@ class FetchResult:
     rendered_with_js: bool = False
     error_reason: str | None = None
     login_required: bool = False
+    raw_bytes: bytes = b""
 
 
 class Fetcher:
@@ -321,8 +322,10 @@ class Fetcher:
             await self._perform_login(account, auth_origin, deadline)
 
         raw_body = ""
+        raw_bytes = b""
         content_type = ""
         status_code = 0
+        is_pdf = False
 
         for _ in range(self.settings.max_redirects + 1):
             if deadline and deadline.expired():
@@ -332,7 +335,10 @@ class Fetcher:
                 return FetchResult(url, current_url, 0, "", "", error_reason=blocked)
 
             cur_origin = _origin_of(current_url)
+            cur_host = (urlparse(current_url).hostname or "").lower()
             headers: dict[str, str] = {}
+            if cur_host == "sec.gov" or cur_host.endswith(".sec.gov"):
+                headers["User-Agent"] = "LedgerSearchEngine/1.0 (ledger-contact@quantyx.dev)"
             # Never send a role's credentials/header/cookie to another origin
             if role != "anonymous" and cur_origin == origin_key:
                 safe_role = _sanitize_header_value(role)
@@ -360,6 +366,7 @@ class Fetcher:
                         current_url = urljoin(current_url, location)
                         continue
                     content_type = resp.headers.get("content-type", "")
+                    is_pdf = ("pdf" in content_type.lower()) or current_url.lower().split("?", 1)[0].endswith(".pdf")
                     if status_code >= 400:
                         return FetchResult(
                             url,
@@ -370,15 +377,21 @@ class Fetcher:
                             error_reason=f"http_{status_code}",
                             login_required=status_code in (401, 403),
                         )
+                    max_bytes = self.settings.max_page_bytes
                     chunks: list[bytes] = []
                     total = 0
                     async for chunk in resp.aiter_bytes():
                         total += len(chunk)
-                        if total > self.settings.max_page_bytes:
+                        if total > max_bytes:
                             break
                         chunks.append(chunk)
-                    encoding = resp.encoding or "utf-8"
-                    raw_body = b"".join(chunks).decode(encoding, errors="replace")
+                    data = b"".join(chunks)
+                    if is_pdf:
+                        raw_bytes = data
+                        raw_body = ""
+                    else:
+                        encoding = resp.encoding or "utf-8"
+                        raw_body = data.decode(encoding, errors="replace")
                     break
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 return FetchResult(url, current_url, 0, "", "", error_reason="timeout")
@@ -389,7 +402,8 @@ class Fetcher:
 
         rendered = False
         if (
-            allow_js
+            not is_pdf
+            and allow_js
             and self.settings.enable_js_render
             and "html" in content_type.lower()
             and needs_js_render(raw_body)
@@ -400,7 +414,11 @@ class Fetcher:
                 raw_body = js_html
                 rendered = True
 
-        login_req = _detect_login_wall(status_code, url, current_url, raw_body) if "html" in content_type.lower() else False
+        login_req = (
+            _detect_login_wall(status_code, url, current_url, raw_body)
+            if (not is_pdf and "html" in content_type.lower())
+            else False
+        )
 
         return FetchResult(
             url=url,
@@ -410,6 +428,7 @@ class Fetcher:
             body=raw_body,
             rendered_with_js=rendered,
             login_required=login_req,
+            raw_bytes=raw_bytes,
         )
 
     async def _ensure_browser(self) -> Any:

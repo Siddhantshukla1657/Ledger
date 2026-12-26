@@ -28,18 +28,20 @@ class Settings:
     max_pages: int = 40
     max_depth: int = 3
     max_redirects: int = 3
-    max_page_bytes: int = 2 * 1024 * 1024  # 2 MiB per fetched page
+    max_page_bytes: int = 20 * 1024 * 1024  # 20 MiB per fetched page (large 10-Ks & PDFs)
     request_timeout_s: float = 18.0
-    fetch_timeout_s: float = 4.0
+    large_request_timeout_s: float = 45.0
+    fetch_timeout_s: float = 8.0
     render_timeout_s: float = 6.0
     enable_js_render: bool = True
+    enable_web_search: bool = True
     max_results: int = 10
     max_outline_items: int = 200
     find_max_bytes: int = 65536
     inspect_max_bytes: int = 65536
     open_max_bytes: int = 262144
     role_header: str = "X-Ledger-Role"
-    user_agent: str = "Ledger/0.1 (agent-search/1)"
+    user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     today_override: str | None = None
 
     def is_origin_allowed(self, url: str) -> bool:
@@ -50,12 +52,15 @@ class Settings:
             return True
         return origin in self.allowed_origins
 
-    def allow_seed(self, url: str) -> None:
-        if url not in self.seeds:
-            self.seeds.append(url)
+    def allow_origin(self, url: str) -> None:
         origin = _origin_of(url)
         if origin and self.allowed_origins:
             self.allowed_origins.add(origin)
+
+    def allow_seed(self, url: str) -> None:
+        if url not in self.seeds:
+            self.seeds.append(url)
+        self.allow_origin(url)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -82,6 +87,7 @@ class Settings:
             fetch_timeout_s=float(os.environ.get("LEDGER_FETCH_TIMEOUT_S", "4.0")),
             render_timeout_s=float(os.environ.get("LEDGER_RENDER_TIMEOUT_S", "6.0")),
             enable_js_render=os.environ.get("LEDGER_ENABLE_JS_RENDER", "1") != "0",
+            enable_web_search=os.environ.get("LEDGER_ENABLE_WEB_SEARCH", "1") != "0",
             role_header=os.environ.get("LEDGER_ROLE_HEADER", "X-Ledger-Role"),
             today_override=os.environ.get("LEDGER_TODAY") or None,
         )

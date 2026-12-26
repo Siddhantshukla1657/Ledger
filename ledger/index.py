@@ -94,6 +94,12 @@ class IndexStore:
                 )
             ]
         if len(matches) > 1:
+            sigs = {
+                (p.title, tuple((b.slice_id, b.text) for b in p.blocks))
+                for _, p in matches
+            }
+            if len(sigs) == 1:
+                return matches[0][1], []
             return None, [
                 WarningItem(
                     kind="role_ambiguous",

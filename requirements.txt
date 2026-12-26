@@ -5,5 +5,7 @@ lxml==6.1.3
 pydantic==2.12.5
 pytest==8.2.2
 pytest-asyncio==1.3.0
+ddgs
+pymupdf
 # Optional for JS rendering fallback (install browser separately via `playwright install chromium`):
 # playwright==1.52.0
