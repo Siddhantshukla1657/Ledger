@@ -220,7 +220,7 @@ def evidence_id(blocks: list[Block]) -> str:
     return "ev-" + ".".join(str(b.position) for b in blocks)
 
 
-def render_evidence(page: PageRecord, blocks: list[Block], query: str = "") -> str:
+def render_evidence(page: PageRecord, blocks: list[Block], query: str = "", whole: bool = False) -> str:
     """Readable digest. Table rows keep their headers; text keeps its section."""
     lines: list[str] = [page.title] if page.title else []
     last = None
@@ -240,6 +240,8 @@ def render_evidence(page: PageRecord, blocks: list[Block], query: str = "") -> s
             # The first sentences define the subject and carry birth and death years.
             sents = sentences(b.text)
             lines.append(" ".join(sents[: max(1, next((i for i in range(1, len(sents) + 1) if len(" ".join(sents[:i])) > 380), len(sents)))]))
+        elif whole:
+            lines.append(b.text)  # a clause cut from a rule can be the clause that decides
         else:
             lines.append(focus_sentences(b.text, query, 700 if plan_query(query).is_claim else 450))
     return "\n".join(lines)
@@ -251,7 +253,7 @@ def open_evidence(page: PageRecord, slice_id: str, query: str = "") -> tuple[lis
         return special
     if slice_id == "page":
         blocks = whole_short_page(page)
-        return (blocks, render_evidence(page, blocks, query)) if blocks else None
+        return (blocks, render_evidence(page, blocks, query, whole=True)) if blocks else None
     if not re.fullmatch(r"ev-\d+(?:\.\d+)*", slice_id or ""):
         return None
     wanted = [int(p) for p in slice_id[3:].split(".")]
@@ -274,7 +276,7 @@ def slice_title(b: Block) -> str:
     return f"{b.heading_path[-1]} — {b.text}"
 
 
-def build_outline(page: PageRecord, query: str, content_of: Any, role: str | None = None) -> list[dict[str, Any]]:
+def build_outline(page: PageRecord, query: str, content_of: Any, role: str | None = None, official_release: bool = False) -> list[dict[str, Any]]:
     """Best-evidence slice first, then a few alternatives. Small by design."""
     scored = score_blocks(query, [page], role=role) if (query or "").strip() else []
     if not scored:
@@ -292,6 +294,12 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
             _item(rows.slice_id, "table", text.split("\n", 1)[1], text),
             _item(rows.blocks[0].slice_id, "table", "Whole table — " + (rows.blocks[0].caption or page.title), content_of(page, rows.blocks[0])),
         ]
+    if plan.wants_dates and official_release:
+        # The announcement's own date, and no other date that could be mistaken for it.
+        dated = title_date(page)
+        if dated:
+            text = render_evidence(page, [dated[0]])
+            return [_item(evidence_id([dated[0]]), "section", f"Release date — {dated[1]}", text)]
     if plan.is_claim:
         picks = deciding_sentences(page, query)
         if picks:
@@ -309,7 +317,7 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
     if full:
         lead = next((b for b, _, _ in scored if _usable(b)), full[0])
         kind = "table" if all(b.block_type == "table_row" for b in full) else "section"
-        out.append(_item("page", kind, "Full page — " + slice_title(lead), render_evidence(page, full, plan_query(query).core)))
+        out.append(_item("page", kind, "Full page — " + slice_title(lead), render_evidence(page, full, plan_query(query).core, whole=True)))
     if chosen:
         digest = render_evidence(page, chosen, plan_query(query).core)
         kind = "table" if all(b.block_type == "table_row" for b in chosen) else "section"

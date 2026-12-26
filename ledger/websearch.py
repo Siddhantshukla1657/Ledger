@@ -168,6 +168,7 @@ class WebDiscoverer:
         self._query_cache: dict[str, list[str]] = {}
         self._tickers_cache: list[tuple[str, str, str]] | None = None
         self._keep_order: set[str] = set()
+        self._release_urls: set[str] = set()
         self._anchors: dict[str, list[str]] = {}
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._ddg_lock = asyncio.Lock()
@@ -238,6 +239,10 @@ class WebDiscoverer:
     def keeps_order(self, query: str) -> bool:
         """True when discovery returned the official documents already in answer order."""
         return " ".join((query or "").split()).lower() in self._keep_order
+
+    def is_release(self, url: str) -> bool:
+        """True for an announcement page this engine picked for a release question."""
+        return url.rstrip("/") in self._release_urls
 
     def anchors(self, query: str) -> list[str]:
         """Pages named in the question itself."""
@@ -332,6 +337,7 @@ class WebDiscoverer:
                     Y=rel[:4], M=rel[5:7], D=rel[8:10],
                 )
             )
+        self._release_urls.update(u.rstrip("/") for u in out)
         return out
 
     async def _release_series(self, slug: str, deadline: Deadline) -> list[tuple[str, str, bool]]:
@@ -454,7 +460,9 @@ class WebDiscoverer:
             except Exception:
                 pass
         pages.sort(key=lambda p: -p[0])
-        out = [f"{base}/{name}" for _, name in pages[:3]]
+        # The question names a statement: its own page is enough, and the many
+        # "(Details)" pages only add look-alike rows and requests.
+        out = [f"{base}/{name}" for _, name in pages[: 1 if plan_query(query).statement and pages and pages[0][0] >= 12 else 3]]
         if doc:
             out.insert(1 if out else 0, f"{base}/{doc}")
         if isinstance(index, dict):

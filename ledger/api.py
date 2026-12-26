@@ -7,6 +7,7 @@ import heapq
 import json
 import os
 import re
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -39,7 +40,38 @@ from .websearch import WebDiscoverer, _CITE_RE
 CONTRACT = "agent-search/1"
 
 
+def _console_trace(endpoint: str, req: Any, resp: dict[str, Any]) -> None:
+    """One short line per call on stderr, so a run log shows what was returned.
+
+    Never prints accounts or site tokens. LEDGER_CONSOLE_TRACE=0 turns it off.
+    """
+    if os.environ.get("LEDGER_CONSOLE_TRACE", "1") == "0" or not isinstance(req, dict):
+        return
+    try:
+        def short(u: str) -> str:
+            return re.sub(r"-[A-Za-z0-9]+(?=\.sites\.)", "-*", re.sub(r"^https?://(?:www\.)?", "", u or ""))[:90]
+
+        def one_line(t: Any, n: int) -> str:
+            return " ".join(str(t or "").split())[:n]
+
+        if endpoint == "/find":
+            role = f" role={req.get('role')}" if req.get("role") else ""
+            print(f"[find]{role} {one_line(req.get('query'), 90)}", file=sys.stderr)
+            for i, r in enumerate(resp.get("results", [])[:6], 1):
+                print(f"   {i}. {short(r['url'])} | {r.get('date')} | {one_line(r.get('why'), 110)}", file=sys.stderr)
+            for w in resp.get("warnings", [])[:2]:
+                print(f"   ! {one_line(w.get('detail'), 110)}", file=sys.stderr)
+        elif endpoint == "/open":
+            print(f"[open] {short(req.get('url', ''))} {one_line(req.get('slice_id'), 24)} | {one_line(resp.get('content'), 260)}", file=sys.stderr)
+        elif endpoint == "/inspect" and not resp.get("outline"):
+            print(f"[inspect] {short(req.get('url', ''))} | EMPTY {one_line(resp.get('warnings'), 120)}", file=sys.stderr)
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _write_debug_log(endpoint: str, req_raw: Any, resp: dict[str, Any]) -> None:
+    _console_trace(endpoint, req_raw, resp)
     log_path = os.environ.get("LEDGER_DEBUG_LOG", "").strip()
     if not log_path:
         return
@@ -648,6 +680,8 @@ class LedgerEngine:
                 if hit is not None:
                     exact[p.url] = hit
         if exact:
+            if any(h.on_statement for h in exact.values()):
+                exact = {u: h for u, h in exact.items() if h.on_statement}
             most = max(h.labels for h in exact.values())
             by_url = {p.url: p for p in pages}
             good = sorted((u for u, h in exact.items() if h.labels == most), key=lambda u: -exact[u].score)
@@ -692,7 +726,7 @@ class LedgerEngine:
             # Only the contract fields: everything else is context the agent pays for.
             slim = {k: entry[k] for k in ("url", "title", "date", "trust", "why")}
             if plan_query(query).wants_dates and used_web_search and (dated := title_date(page)):
-                slim["why"] = _trim_why(f"{page.title}: {dated[1]}", 300)
+                slim["why"] = "First release announcement." if dated[1] in page.title else f"Released {dated[1]}."
                 slim["date"] = _normalize_iso_date(extract_date(dated[1])) or slim["date"]
             if page.url in exact:
                 hit = exact[page.url]
@@ -800,7 +834,7 @@ class LedgerEngine:
         hint = req.role or self._role_hint.get(normalize_url(page.url))
         if any(b.unverified_notice for b in page.blocks):
             warnings.append(WarningItem(kind="unverified_notice", detail="User reviews on this page contain an unverified notice; it is not official."))
-        outline = build_outline(page, req.query or "", slice_content, role=hint)[: self.settings.max_outline_items]
+        outline = build_outline(page, req.query or "", slice_content, role=hint, official_release=self.web_discoverer.is_release(page.url))[: self.settings.max_outline_items]
 
         payload = {
             "contract": CONTRACT,

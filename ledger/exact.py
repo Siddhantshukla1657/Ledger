@@ -41,6 +41,7 @@ class ExactRows:
     cols: list[int]  # empty = show every column
     score: float
     labels: int
+    on_statement: bool = False  # found in the financial statement the question names
 
     @property
     def slice_id(self) -> str:
@@ -104,6 +105,18 @@ def _pick_columns(block: Block, label_col: int, plan: QueryPlan, q_set: set[str]
     return hit
 
 
+def _group_total(page: PageRecord, b: Block) -> Block | None:
+    """"Inventory, at lower of cost:" / "Finished goods" / "Total": the figure asked for is the total."""
+    rows = [x for x in page.blocks if x.table_id == b.table_id and x.position > b.position][:7]
+    for x in rows:
+        label = next((c for c in x.cells if c and re.search(r"[A-Za-z]{2}", c)), "")
+        if re.match(r"total\b", label, re.I) and any(_NUM_RE.search(c) for c in x.cells):
+            return x if len(_stems(label)) <= 1 or set(_stems(label)) - {"total"} <= set(_stems(" ".join(b.cells))) else None
+        if not any(_NUM_RE.search(c) for c in x.cells):
+            return None
+    return None
+
+
 def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     """Rows whose label is named in the question, from the best-fitting table."""
     plan = plan_query(query)
@@ -115,8 +128,14 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     proper = {stem(t.lower()) for t in re.findall(r"(?<![.?!]\s)(?<!^)\b[A-ZÀ-Þ][\w’'-]{2,}", plan.core) for t in tokenize(t)}
     tables: dict[int, list[tuple[Block, tuple[int, int], int, int]]] = {}
     for b in page.blocks:
-        if b.table_id < 0 or b.unverified_notice or not any(_NUM_RE.search(c) for c in b.cells):
+        if b.table_id < 0 or b.unverified_notice:
             continue
+        shown = b
+        if not any(_NUM_RE.search(c) for c in b.cells):
+            total = _group_total(page, b) if plan.statement else None
+            if total is None:
+                continue
+            shown = total
         best: tuple[Block, tuple[int, int], int, int] | None = None
         for col, lab in _labels(b):
             if len(set(lab) - _GENERIC) == 0 and len(lab) < 2:
@@ -125,8 +144,8 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
                 continue
             w = _window(lab, q)
             if w and (best is None or w[1] - w[0] > best[2]):
-                best = (b, w, w[1] - w[0], col)
-        if best and any(_NUM_RE.search(c) for i, c in enumerate(b.cells) if i != best[3]):
+                best = (shown, w, w[1] - w[0], col)
+        if best and any(_NUM_RE.search(c) for i, c in enumerate(shown.cells) if i != best[3]):
             tables.setdefault(b.table_id, []).append(best)
     found: ExactRows | None = None
     for rows in tables.values():
@@ -142,20 +161,25 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
         name = f"{' '.join(first.heading_path[1:] or first.heading_path)} {first.caption}"
         heads = " ".join(first.col_headers)
         name_set = set(_stems(name))
+        on_statement = False
         score = 1.0 * sum(r[2] for r in kept) + 0.8 * len(name_set & q_set) + 0.6 * len(set(_stems(heads)) & q_set)
-        score -= 1.5 * len(name_set & neg)
+        title = set(_stems(re.sub(r"\s*[-–|]\s*Wikipedia.*$", "", page.title or ""))) if not plan.statement else set()
+        # "2018 FIFA World Cup Group D" is a worse home for the answer than "2018 FIFA World Cup".
+        score += 0.4 * len(title & q_set) - 0.6 * len(title - q_set)
+        score -= 1.5 * len((name_set | title) & neg)
         if plan.statement:
             where = f"{name} {page.title if first.table_id == 0 else ''} {heads}".lower()
             key = "balance sheet" if "balance" in plan.statement else plan.statement.split(" of ")[-1]
             alt = ("financial position", "financial condition") if key == "balance sheet" else ("balance sheet",) if "position" in key else ()
             if any(k.rstrip("s") in where for k in (key, *alt)) and "parenthetical" not in where:
                 score += 6.0
+                on_statement = True
             # The statement itself is a long table; a note repeating one figure is short.
             score += min(3.0, sum(1 for b in page.blocks if b.table_id == first.table_id) / 10)
         cols = _pick_columns(first, kept[0][3], plan, q_set)
         score += 1.0 if cols else 0.0
         if found is None or score > found.score:
-            found = ExactRows([r[0] for r in kept], cols, score, len(kept))
+            found = ExactRows([r[0] for r in kept], cols, score, len(kept), on_statement)
     return found
 
 
@@ -177,10 +201,18 @@ def render_rows(page: PageRecord, blocks: list[Block], cols: list[int]) -> str:
     for x in (first.heading_path[-1] if first.heading_path else "", first.caption):
         if x and x not in where:
             where.append(x)
+    rows = []
+    for b in blocks:
+        text = _row_text(b, cols)
+        if re.match(r"total\s+—", text, re.I):
+            group = next((x for x in reversed(page.blocks[: b.position]) if x.table_id == b.table_id and not any(_NUM_RE.search(c) for c in x.cells)), None)
+            if group is not None:
+                text = f"{re.split(r'[,:(]', group.text)[0].split(': ')[-1].strip()} — {text}"
+        rows.append(text)
     unit = next((h for h in first.col_headers if re.search(r"million|thousand|billion", h, re.I)), "") or first.unit_note
     if unit and unit not in " ".join(where):
         where.append(unit)
-    return " · ".join(where) + "\n" + "\n".join(_row_text(b, cols) for b in blocks)
+    return " · ".join(where) + "\n" + "\n".join(rows)
 
 
 def open_rows(page: PageRecord, slice_id: str) -> tuple[list[Block], str] | None:

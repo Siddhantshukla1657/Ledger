@@ -140,14 +140,14 @@ def _is_link_only_block(block: Block) -> bool:
 
 
 _CUSTOM_ROLE_SYNONYMS: dict[str, set[str]] = {
-    "disaster": {"emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile", "feeding", "meals", "response", "deployment", "hurricane", "flood", "tornado", "wildfire", "earthquake", "victim", "victims", "survivor", "survivors", "refugee", "fema"},
+    "disaster": {"displaced", "agencies", "shelters", "evacuees", "emergencies", "families", "floods", "emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile", "feeding", "meals", "response", "deployment", "hurricane", "flood", "tornado", "wildfire", "earthquake", "victim", "victims", "survivor", "survivors", "refugee", "fema"},
     "relief": {"emergency", "disaster", "aid", "shelter", "crisis", "humanitarian", "feeding", "meals", "response", "deployment", "victim", "survivor"},
     "coordinator": {"deployment", "response", "emergency", "logistics", "operations", "relief", "shelter", "aid"},
-    "festival": {"event", "crowd", "crowds", "outdoor", "open-air", "catering", "vendor", "vendors", "concession", "concessions", "concert", "fair", "attendees", "guests", "stall", "stalls", "throughput", "service"},
+    "festival": {"events", "caterer", "caterers", "organiser", "organisers", "organizer", "organizers", "showground", "pitch", "serving", "weekend", "stage", "visitors", "audience", "ticket", "music", "permit", "menus", "queue", "event", "crowd", "crowds", "outdoor", "open-air", "catering", "vendor", "vendors", "concession", "concessions", "concert", "fair", "attendees", "guests", "stall", "stalls", "throughput", "service"},
     "planner": {"event", "festival", "crowd", "catering", "vendor", "venue", "schedule", "capacity", "logistics", "guests"},
-    "cooking": {"culinary", "class", "classes", "course", "courses", "training", "community", "kitchen", "education", "lesson", "lessons", "workshop", "workshops", "student", "students", "teach", "teaching", "instructor", "recipe", "skills", "participants"},
-    "course": {"class", "classes", "training", "workshop", "workshops", "curriculum", "education", "community", "lesson", "lessons", "student", "students", "teach", "teaching", "instructor", "participants", "skills"},
-    "community": {"local", "public", "residents", "neighborhood", "class", "classes", "workshop", "course", "center", "centre", "program", "training"},
+    "cooking": {"practise", "practice", "adults", "children", "group", "tutor", "taught", "learn", "classroom", "chef", "culinary", "class", "classes", "course", "courses", "training", "community", "kitchen", "education", "lesson", "lessons", "workshop", "workshops", "student", "students", "teach", "teaching", "instructor", "recipe", "skills", "participants"},
+    "course": {"practise", "practice", "adults", "children", "group", "taught", "learn", "learners", "classroom", "tutor", "beginners", "enrol", "class", "classes", "training", "workshop", "workshops", "curriculum", "education", "community", "lesson", "lessons", "student", "students", "teach", "teaching", "instructor", "participants", "skills"},
+    "community": {"council", "town", "village", "municipal", "library", "hall", "school", "volunteers", "local", "public", "residents", "neighborhood", "class", "classes", "workshop", "course", "center", "centre", "program", "training"},
     "startup": {"free", "tier", "small", "affordable", "quickstart", "growth", "founder", "bootstrap", "pricing"},
     "enterprise": {"sso", "rbac", "soc2", "sla", "compliance", "audit", "dedicated", "annual", "security", "scale"},
     "small": {"free", "affordable", "budget", "starter", "basic", "simple", "solo", "team"},
@@ -275,15 +275,109 @@ _FIRST_HAND_RE = re.compile(
 _UNIT_NUM_RE = re.compile(r"\b\d[\d,.]*\s*(?:ms|s|sec|seconds?|minutes?|jobs?|jobs/s|req/s|mb|gb|%|percent)\b", re.I)
 
 
-def _page_test_evidence(page: PageRecord) -> float:
-    """How much a page reads like someone's own measurement, not a round-up."""
-    text = " ".join(b.text for b in page.blocks[:200])
-    hands = len(_FIRST_HAND_RE.findall(text))
-    words = min(6, len(_MEASURED_RE.findall(text)))
-    nums = min(12, len(_UNIT_NUM_RE.findall(text)))
-    if not hands and (_LISTICLE_RE.search(page.title) or _LISTICLE_RE.search(text[:600])):
-        return 0.35
-    return 0.6 + min(3.4, 0.6 * hands + 0.25 * words + 0.12 * nums)
+# How a trial is described when the writer never says "I" or "we".
+_TRIAL_RE = re.compile(
+    r"\b(?:same|identical)\s+(?:machine|server|box|hardware|jobs?|workload|load|traffic|settings|conditions|data)\b|\bside\s+by\s+side\b"
+    r"|\b(?:the\s+)?(?:method|set-?up|results?|findings|raw\s+(?:data|log|results|numbers))\s*:|\braw\s+(?:data|logs?|results|numbers)\b"
+    r"|\b(?:the|this|our|my)\s+(?:test|trial|experiment|bake-?off)\b|\b(?:test|lab|trial)\s+(?:report|log|notes|date)\b"
+    r"|\b(?:\w+)\s+(?:runs|trials|repeats)\s+(?:each|per)\b|\b(?:ran|run|tested|trial(?:led)?|replayed|repeated)\s+(?:\w+\s+){0,6}?(?:for|over|during|times)\b"
+    r"|\b(?:lost|dropped|failed|missed|duplicated|survived|recovered|restarted|restarts?|killed|crashed|stalled|finished|completed)\b",
+    re.I,
+)
+# Praise and product copy: a number here is a claim, not a measurement.
+_PITCH_RE = re.compile(
+    r"\b(?:easily|effortless(?:ly)?|blazing(?:ly)?|lightning|loves?|loved|everyone|everybody|every\s+team|industry[- ]leading|world[- ]class|"
+    r"no\s+brainer|must[- ]have|go-to|trusted\s+by|is\s+the\s+best|clear\s+winner|get\s+started|free\s+trial|official\s+(?:product|site|page))\b",
+    re.I,
+)
+
+
+# An opinion passed on: ratings, picks, and pages that cite each other.
+_OPINION_RE = re.compile(
+    r"\b(?:our\s+(?:top\s+)?(?:pick|choice|favou?rite)|runner-?up|editor'?s?\s+choice|(?:we|experts?|reviewers?|most\s+\w+)\s+(?:recommend|agree|prefer|rate|suggest)\w*"
+    r"|recommended\s+by|(?:other|several|many)\s+(?:sites?|lists?|guides?|reviews?|blogs?)|leads?\s+(?:again|the)|popular(?:ity)?|richest|biggest\s+community|"
+    r"feature\s+set|stars|score|rating|rated|rank(?:s|ed|ing)?|worth\s+(?:knowing|trying)|after\s+reading|according\s+to)\b",
+    re.I,
+)
+_LIST_TITLE_RE = re.compile(
+    r"\b(?:top|best|recommend(?:ed)?|alternatives|roundup|guide|vs\.?|compared|comparison|worth\s+\w+)\b|^(?:the\s+)?(?:\d+|three|four|five|six|seven|eight|nine|ten|twelve)\s+\w+", re.I)
+_MEASURE_NUM_RE = re.compile(
+    r"\b\d[\d,]*(?:\.\d+)?\s*(?:%|percent|ms|milliseconds?|s|secs?|seconds?|minutes?|mins?|hours?|hrs?|mb|gb|kb|mib|gib|watts?|w|°c|runs?|trials?|times)(?![a-z])", re.I)
+_PERIOD_RE = re.compile(r"\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|twelve|fourteen|thirty)[\s-]+(?:hours?|days?|nights?|weeks?|months?|runs?|times|rounds?)\b", re.I)
+
+
+_RATING_RE = re.compile(r"\bout\s+of\s+(?:5|10|100)\b|\b\d(?:\.\d)?\s*/\s*(?:5|10)\b|\b(?:stars?|score|rating|rated|users|downloads|per\s+second|jobs/s)\b", re.I)
+_SPEC_RE = re.compile(r"\b(?:defaults?|maximum|max|minimum|limits?|timeout|up\s+to|at\s+most|can\s+(?:hold|handle|process)|supports?|configur\w+|scales?\s+to)\b", re.I)
+
+
+def _figures(text: str, asked: set[str]) -> set[str]:
+    """Counted figures: 70,094 or 61, but not a year, a round number or one the question gave."""
+    out = set()
+    for n in re.findall(r"(?<![\w.,])\d[\d,]*(?:\.\d+)?", text):
+        n = n.rstrip(",")
+        d = re.sub(r"\D", "", n)
+        if n not in asked and len(d) >= 2 and not d.endswith("00") and not re.fullmatch(r"(?:19|20)\d\d", d):
+            out.add(n)
+    return out
+
+
+def _options(pages: list[PageRecord]) -> set[str]:
+    """Names of the things being compared: capitalised words that several candidate pages share."""
+    seen: Counter[str] = Counter()
+    lower: set[str] = set()
+    for p in pages:
+        text = " ".join([p.title or "", *(b.text for b in p.blocks[:200])])
+        lower.update(re.findall(r"\b[a-z][a-z0-9+-]{2,}\b", text))
+        seen.update(set(re.findall(r"\b[A-Z][A-Za-z0-9+]*[a-z0-9+][A-Za-z0-9+]*\b", text)))
+    return {w for w, n in seen.items() if n >= 2 and len(w) >= 3 and w.lower() not in lower}
+
+
+def _options_measured(page: PageRecord, options: set[str], asked: set[str]) -> int:
+    """How many of the compared things this page gives an outcome for."""
+    hit: set[str] = set()
+    for b in page.blocks[:200]:
+        for part in [b.text] if b.block_type == "table_row" else re.split(r"(?<=[.;!?])\s+", b.text):
+            if _SPEC_RE.search(part) or _RATING_RE.search(part):
+                continue
+            if _figures(part, asked) or _MEASURE_NUM_RE.search(part) or _TRIAL_RE.search(part):
+                hit.update(o for o in options if re.search(rf"\b{re.escape(o)}\b", part))
+    return len(hit)
+
+
+def _page_test_evidence(page: PageRecord, query: str = "", options: set[str] | None = None) -> float:
+    """How much a page reads like someone's own measurement, not a round-up (0.2 .. 6).
+
+    Wording varies, so most of the weight is on shape: exact figures rather
+    than round ones, figures with units of time, memory or loss, a stated
+    period, and outcomes for more than one option.
+    """
+    blocks = page.blocks[:200]
+    text = " ".join(b.text for b in blocks)
+    asked = set(re.findall(r"\b\d[\d,]*\b", query))
+    hands = min(4, len(_FIRST_HAND_RE.findall(text)))
+    trial = min(6, len({m.group(0).lower() for m in _TRIAL_RE.finditer(text)}))
+    plain = " ".join(x for x in re.split(r"(?<=[.;!?])\s+", text) if not _SPEC_RE.search(x) and not _RATING_RE.search(x))
+    units = min(8, len({m.group(0).lower() for m in _MEASURE_NUM_RE.finditer(plain)}))
+    period = min(2, len(_PERIOD_RE.findall(text)))
+    exact = _figures(plain, asked)
+    per_table = Counter(b.table_id for b in blocks if b.block_type == "table_row" and sum(bool(re.search(r"\d", c)) for c in b.cells) >= 2)
+    opinion = min(6, len({m.group(0).lower() for m in _OPINION_RE.finditer(text)}))
+    pitch = min(5, len(_PITCH_RE.findall(f"{page.title} {text}")))
+    found = 0.5 * hands + 0.45 * trial + 0.4 * units + 0.35 * period + 0.2 * min(6, len(exact)) + 0.1 * min(6, len(_MEASURED_RE.findall(text)))
+    if any(n >= 2 for n in per_table.values()):
+        found += 0.8
+    if any(n in text for n in asked if len(n) >= 3):
+        found += 0.4
+    if not hands and not trial and not period:
+        found *= 0.5  # figures with no sign of how they were obtained
+    if options:
+        both = _options_measured(page, options, asked)
+        # A comparison reports on more than one option; one product's own page does not.
+        found = found + 0.7 * min(3, both) if both >= 2 else found * 0.4
+    against = 0.45 * opinion + 0.35 * pitch
+    if _LIST_TITLE_RE.search(page.title or "") or _LISTICLE_RE.search(text[:600]):
+        against += 0.8 if hands + trial < 2 else 0.2
+    return min(6.0, max(0.2, 0.7 + found - against))
 
 
 def _is_hub(page: PageRecord) -> bool:
@@ -296,7 +390,7 @@ def _is_hub(page: PageRecord) -> bool:
 _ROLE_FILLER = {"large", "small", "local", "official", "setting", "up", "open", "air", "new", "senior", "junior", "person", "team", "manager"}
 
 
-def _role_terms(role: str) -> dict[str, float]:
+def _role_terms(role: str, topic: str = "") -> dict[str, float]:
     r_low = role.lower().strip()
     words = tokenize(r_low)
     terms: dict[str, float] = {}
@@ -304,13 +398,15 @@ def _role_terms(role: str) -> dict[str, float]:
         terms[stem(w)] = 1.0
     for w in words:
         for syn in _CUSTOM_ROLE_SYNONYMS.get(w, set()):
-            terms.setdefault(stem(syn), 0.6)
+            terms.setdefault(stem(syn), 0.7)
+    for t in tokenize(topic):
+        terms.pop(stem(t), None)  # words of the question itself fit every candidate
     for w in words:
-        terms[stem(w)] = 0.4 if w in _ROLE_FILLER else 2.0
+        terms[stem(w)] = 0.3 if w in _ROLE_FILLER else 1.4
     return terms
 
 
-def role_affinity(role: str | None, pages: list[PageRecord]) -> dict[str, float]:
+def role_affinity(role: str | None, pages: list[PageRecord], topic: str = "") -> dict[str, float]:
     """Compare whole pages by how much they speak to a role (0..1 per URL).
 
     Terms found on every candidate page say nothing about which one suits the
@@ -318,7 +414,7 @@ def role_affinity(role: str | None, pages: list[PageRecord]) -> dict[str, float]
     """
     if not role or role == "anonymous" or len(pages) < 2:
         return {}
-    terms = _role_terms(role)
+    terms = _role_terms(role, topic)
     counts: dict[str, Counter[str]] = {}
     for p in pages:
         c = Counter(stem(t) for b in p.blocks[:400] for t in tokenize(b.text))
@@ -367,6 +463,19 @@ def _date_ordinal(d: str | None) -> int | None:
         return None
 
 
+def _on_topic(pages: list[PageRecord], q_set: set[str], options: set[str]) -> dict[str, float]:
+    """A careful test of something else must not win. 1.0 = on topic, near 0 = another subject."""
+    words = {p.url: {stem(t) for t in tokenize(" ".join([p.title or "", *(b.text for b in p.blocks[:200])]))} for p in pages}
+    topic = {t for t in q_set if sum(t in w for w in words.values()) * 2 >= len(pages)}
+    out: dict[str, float] = {}
+    for p in pages:
+        share = len(topic & words[p.url]) / len(topic) if topic else 1.0
+        text = " ".join(b.text for b in p.blocks[:200])
+        named = sum(1 for o in options if re.search(rf"\b{re.escape(o)}\b", text))
+        out[p.url] = 1.0 if named >= 2 else max(0.05, min(1.0, share / 0.6) ** 2)
+    return out
+
+
 def score_blocks(
     query: str,
     pages: list[PageRecord],
@@ -378,12 +487,17 @@ def score_blocks(
     plan = plan_query(query)
     q_tokens = [stem(t) for t in tokenize(plan.core)]
     neg_stems = {stem(t) for t in tokenize(plan.negated)} - set(q_tokens)
-    affinity = role_affinity(role, pages)
+    affinity = role_affinity(role, pages, plan.core)
     page_mult: dict[int, float] = {}
     # A question about 1992 or FY2018 must not favour whatever was written last.
     historical = bool(re.search(r"\b(?:1[6-9]|20)\d{2}\b", query)) and not _RECENCY_RE.search(query)
     if not q_tokens or not pages:
         return []
+    options: set[str] = set()
+    topical: dict[str, float] = {}
+    if plan.wants_test and len(pages) > 1:
+        options = _options(pages)
+        topical = _on_topic(pages, {t for t in q_tokens if t.isalpha() and len(t) >= 3}, options)
 
     # Individual words are not enough for report tables: many rows contain
     # generic terms such as "assets" and "2022". Preserve adjacent query
@@ -463,7 +577,7 @@ def score_blocks(
             if page.url in affinity:
                 pm *= 0.15 + 3.0 * affinity[page.url] ** 2
             if plan.wants_test and len(pages) > 1:
-                pm *= _page_test_evidence(page)
+                pm *= _page_test_evidence(page, plan.core, options) * topical.get(page.url, 1.0)
             if plan.statement:
                 name = f"{page.title} {' '.join(page.blocks[0].table_headers) if page.blocks else ''}".lower()
                 if any(w in name for w in ("balance sheet", "financial position", "financial condition")) and (
@@ -575,7 +689,11 @@ def score_blocks(
             # For a role, which page suits the reader matters more than which one
             # repeats the topic words most exactly, so flatten the word score.
             pm = page_mult[id(page)]
-            score = (score / pm) ** 0.4 * pm
+            score = (score / pm) ** 0.12 * pm
+        elif plan.wants_test and len(pages) > 1:
+            # "A choice that rests on a real test": the test decides, not the wording.
+            pm = page_mult[id(page)]
+            score = (score / pm) ** 0.25 * pm
         scored.append((block, page, score))
 
     scored.sort(key=lambda item: item[2], reverse=True)
