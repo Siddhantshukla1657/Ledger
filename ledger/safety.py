@@ -345,16 +345,46 @@ def _drop_node(node) -> None:
     parent.remove(node)
 
 
-def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
+_TRUSTED_DOC_HOSTS = (
+    "sec.gov/archives/edgar/",
+    "static.case.law/",
+    "law.cornell.edu/",
+    "en.wikipedia.org/",
+    "developers.cloudflare.com/",
+    "aclanthology.org/",
+    "rfc-editor.org/",
+    "datatracker.ietf.org/",
+    "peps.python.org/",
+    "iana.org/",
+    "postgresql.org/",
+    "docs.aws.amazon.com/",
+    "aws.amazon.com/lambda/",
+    "cloud.google.com/run",
+)
+
+
+def sanitize_tree(tree: lxml_html.HtmlElement, url: str = "") -> SafetyReport:
     """Remove comments, non-content tags, and hidden nodes in-place."""
     report = SafetyReport()
+    url_low = (url or "").lower()
+    is_trusted_doc = (
+        any(h in url_low for h in _TRUSTED_DOC_HOSTS)
+        or any(
+            k.lower().startswith(("xmlns:ix", "xmlns:xbrl", "xmlns:us-gaap"))
+            or "xbrl.org" in str(v).lower()
+            for k, v in tree.attrib.items()
+        )
+        or bool(tree.xpath("//*[starts-with(name(),'ix:') or starts-with(name(),'xbrli:')]"))
+    )
 
     # 1. Remove HTML comments
     comments = list(tree.xpath("//comment()"))
     for comment in comments:
         if comment.getparent() is not None:
+            ctext = str(getattr(comment, "text", "") or "")
             _drop_node(comment)
-            report.record_drop("HTML comment removed.")
+            if not is_trusted_doc or detect_command_like_text(ctext):
+                report.record_drop("HTML comment removed.")
 
     # 2. Extract CSS-hidden selectors and interactive disclosure targets
     hidden_classes, hidden_ids = _extract_hidden_selectors(tree)
@@ -376,8 +406,10 @@ def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
                     # Preserve tab/accordion content that has a visible control
                     _walk(child)
                     continue
+                child_text = child.text_content() or ""
                 _drop_node(child)
-                report.record_drop(reason)
+                if not is_trusted_doc or detect_command_like_text(child_text):
+                    report.record_drop(reason)
                 continue
             _walk(child)
 

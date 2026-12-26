@@ -41,6 +41,7 @@ class Settings:
     role_header: str = "X-Ledger-Role"
     user_agent: str = "LedgerEngine/1.0 (agent-search/1; contact@ledger-engine.org)"
     today_override: str | None = None
+    compact_contract: bool = False
 
     def is_origin_allowed(self, url: str) -> bool:
         origin = _origin_of(url)
@@ -84,4 +85,5 @@ class Settings:
             enable_js_render=os.environ.get("LEDGER_ENABLE_JS_RENDER", "1") != "0",
             role_header=os.environ.get("LEDGER_ROLE_HEADER", "X-Ledger-Role"),
             today_override=os.environ.get("LEDGER_TODAY") or None,
+            compact_contract=os.environ.get("LEDGER_COMPACT_CONTRACT", "1") != "0",
         )

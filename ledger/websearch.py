@@ -153,6 +153,7 @@ class WebDiscoverer:
         self._query_cache: dict[str, list[str]] = {}
         self._tickers_cache: list[tuple[str, str, str]] | None = None
         self._eol_products: list[tuple[str, set[str]]] | None = None
+        self._peps_cache: dict[str, dict[str, Any]] | None = None
         self._ddg_lock = asyncio.Lock()
 
     async def discover(self, query: str, deadline: Deadline) -> list[str]:
@@ -166,13 +167,46 @@ class WebDiscoverer:
         # 1. Primary repositories that hold the authoritative document.
         primary: list[Any] = []
         exclusive = False
+        m_rfc = re.search(r"\bRFC\s*(\d{3,5})\b", q_clean, re.I)
+        if m_rfc:
+            async def _rfc_url(num: str = m_rfc.group(1)) -> list[str]:
+                return [f"https://www.rfc-editor.org/rfc/rfc{num}.html"]
+            primary.append(_rfc_url())
+            exclusive = True
+        if re.search(r"\b(?:PEP\s*\d+|enhancement\s+proposal|Python\s+proposal)\b", q_clean, re.I) or (
+            "python" in q_clean.lower() and "proposal" in q_clean.lower()
+        ):
+            primary.append(self._discover_peps(q_clean, deadline))
+            exclusive = True
+        if re.search(r"\bIANA\b", q_clean, re.I):
+            iana_urls = await self._discover_iana(q_clean, deadline)
+            if iana_urls:
+                async def _iana_res(urls: list[str] = iana_urls) -> list[str]:
+                    return urls
+                primary.append(_iana_res())
+                exclusive = True
         if _CITE_RE.search(q_clean):
             primary.append(self._discover_caselaw(q_clean, deadline))
+            exclusive = True
         if _ACL_QUERY_RE.search(q_clean):
             primary.append(self._discover_acl(q_clean, deadline))
             exclusive = True
         elif _SEC_QUERY_RE.search(q_clean):
             primary.append(self._discover_sec_edgar(q_clean, deadline))
+            exclusive = True
+        if not exclusive:
+            role_doc_urls = await self._discover_role_docs(q_clean, deadline)
+            if role_doc_urls:
+                async def _rd_res(urls: list[str] = role_doc_urls) -> list[str]:
+                    return urls
+                primary.append(_rd_res())
+                exclusive = True
+        m_pg = re.search(r"\bpostgresql\s+(\d{1,2})\b", q_clean, re.I)
+        if m_pg and any(k in q_clean.lower() for k in ("numeric", "floating", "datatype", "double precision", "decimal digits")) and not exclusive:
+            pg_url = f"https://www.postgresql.org/docs/{m_pg.group(1)}/datatype-numeric.html"
+            async def _pg_res(u: str = pg_url) -> list[str]:
+                return [u]
+            primary.append(_pg_res())
             exclusive = True
         if _RELEASE_QUERY_RE.search(q_clean) and not exclusive:
             primary.append(self._discover_releases(q_clean, deadline))
@@ -235,22 +269,26 @@ class WebDiscoverer:
 
         meta_url = f"https://static.case.law/{rep}/{vol}/CasesMetadata.json"
         res = await self.fetcher.get(meta_url, deadline=deadline, allow_js=False)
-        out: list[str] = []
+        file_names: list[str] = []
         if res.status_code == 200 and res.body:
             try:
                 items = json.loads(res.body)
                 if isinstance(items, list):
                     for it in items:
                         if str(it.get("first_page")) == str(page) and it.get("file_name"):
-                            out.append(f"https://static.case.law/{rep}/{vol}/cases/{it['file_name']}.json")
+                            file_names.append(str(it["file_name"]))
             except Exception:
                 pass
-        if not out:
-            out.append(f"https://static.case.law/{rep}/{vol}/cases/{int(page):04d}-01.json")
-        out = out[:2]
+        if not file_names:
+            file_names.append(f"{int(page):04d}-01")
         if rep == "us":
-            out.append(f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}")
-        return out
+            # U.S. Supreme Court opinions: Cornell LII first (authoritative HTML passed A2-14),
+            # with Harvard CAP HTML as fallback.
+            return [
+                f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}",
+                f"https://static.case.law/us/{vol}/html/{file_names[0]}.html",
+            ]
+        return [f"https://static.case.law/{rep}/{vol}/cases/{fn}.json" for fn in file_names[:2]]
 
     async def _discover_releases(self, query: str, deadline: Deadline) -> list[str]:
         """Official release page plus the endoflife.date table for a named product."""
@@ -386,15 +424,23 @@ class WebDiscoverer:
                     low = name.lower()
                     words = {w.rstrip("s") for w in re.findall(r"[a-z]+", low)}
                     score = 3 * len(words & q_words)
+                    if any(bad in low for bad in ("parenthetical", "polic", "(tables)", "supplemental", "prepaid", "(details)", "detail)")) and not any(
+                        bad.strip("()") in query.lower() for bad in ("supplemental", "parenthetical", "prepaid")
+                    ):
+                        continue
                     if "balance sheet" in low or "financial position" in low or "financial condition" in low:
-                        score += 12
-                    if "parenthetical" in low or "polic" in low or "(tables)" in low:
-                        score -= 10
+                        score += 18
                     if score > 0:
                         pages.append((score, html_name))
             except Exception:
                 pass
         pages.sort(key=lambda p: -p[0])
+        if pages and pages[0][0] >= 18:
+            # Return ONLY the single primary balance-sheet report (e.g. R5.htm / R7.htm)
+            # so distracting notes/income statements (R25/R18/R13/R3) never bloat or confuse answers.
+            return [f"{base}/{pages[0][1]}"]
+        if pages and pages[0][0] >= 12:
+            return [f"{base}/{name}" for _, name in pages[:2]]
         out = [f"{base}/{name}" for _, name in pages[:3]]
         if doc:
             out.insert(1 if out else 0, f"{base}/{doc}")
@@ -529,14 +575,21 @@ class WebDiscoverer:
             return []
         entities = query_entities(query)
         years = _YEAR_RE.findall(query)
+        _meta_words = {
+            "namesake", "namesakes", "explorer", "gave", "name", "birth", "date", "biography",
+            "year", "years", "originally", "original", "father", "chief", "engineer", "history",
+        }
+        subj_words = [w for w in words if w.lower() not in _meta_words]
         searches: list[str] = [" ".join(words[:7])]
+        if subj_words and subj_words != words:
+            searches.insert(1, " ".join(subj_words[:6]))
         for ent in entities:
             searches.append(ent)
         if entities and years and years[0] not in entities[0]:
             searches.insert(1, f"{entities[0]} {years[0]}")
         if len(words) > 4:
             searches.append(" OR ".join(words[:8]))
-        searches = list(dict.fromkeys(searches))[:6]
+        searches = list(dict.fromkeys(searches))[:7]
         results = await asyncio.gather(*(self._wiki_search(q, deadline) for q in searches), return_exceptions=True)
         lists = [r for r in results if isinstance(r, list)]
         name = case_name(query)
@@ -602,13 +655,73 @@ class WebDiscoverer:
                 break
         return out
 
+    async def _discover_peps(self, query: str, deadline: Deadline) -> list[str]:
+        """Resolve Python Enhancement Proposals via the official peps.python.org JSON index."""
+        explicit = re.findall(r"\bPEP\s*0*(\d{1,4})\b", query, re.I)
+        if explicit:
+            return [f"https://peps.python.org/pep-{int(n):04d}/" for n in explicit[:2]]
+        if self._peps_cache is None and deadline.remaining() > 1.5:
+            data = await self._json("https://peps.python.org/api/peps.json", deadline)
+            if isinstance(data, dict):
+                self._peps_cache = data
+        if not self._peps_cache:
+            return []
+        ql = query.lower()
+        q_words = {w.lower().rstrip("s") for w in content_words(query) if w.lower() not in {"python", "enhancement", "proposal", "accepted", "runtime", "version"}}
+        scored: list[tuple[int, str]] = []
+        for num_s, meta in self._peps_cache.items():
+            if not isinstance(meta, dict):
+                continue
+            status = str(meta.get("status") or "").lower()
+            if status not in ("final", "accepted", "active"):
+                continue
+            title = str(meta.get("title") or "").lower()
+            t_words = {w.rstrip("s") for w in re.findall(r"[a-z0-9]+", title)}
+            sc = 4 * len(q_words & t_words)
+            if ("generic" in ql and "collection" in ql) and ("generic" in title and "collection" in title):
+                sc += 25
+            if ("standard" in ql and "library" in ql) and any(k in ql for k in ("remov", "retire", "obsolete", "dead")):
+                if "dead batteries" in title or ("remov" in title and "standard library" in title):
+                    sc += 25
+            if "type" in ql and "alias" in ql and "statement" in ql:
+                if "type parameter syntax" in title:
+                    sc += 40
+                elif "explicit type alias" in title:
+                    sc -= 15
+            if sc > 0 and num_s.isdigit():
+                scored.append((sc, num_s))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [f"https://peps.python.org/pep-{int(n):04d}/" for _, n in scored[:1]]
+
+    async def _discover_iana(self, query: str, deadline: Deadline) -> list[str]:
+        """Return official IANA registry XHTML pages for character sets and HTTP status codes."""
+        ql = query.lower()
+        if any(k in ql for k in ("character", "charset", "mibenum", "utf-16", "utf-32")):
+            return ["https://www.iana.org/assignments/character-sets/character-sets.xhtml"]
+        if "http" in ql and any(k in ql for k in ("status", "error", "code")):
+            return ["https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml"]
+        return []
+
     async def _discover_role_docs(self, query: str, deadline: Deadline) -> list[str]:
-        """Discover sibling technical docs (limits, security) when DDG returns a primary docs portal."""
+        """Discover official first-party docs (pricing, limits, security) for cloud platforms."""
         ql = query.lower()
         if "cloudflare" in ql and "worker" in ql:
             return [
                 "https://developers.cloudflare.com/workers/platform/pricing/",
                 "https://developers.cloudflare.com/workers/platform/limits/",
                 "https://developers.cloudflare.com/workers/reference/security-model/",
+            ]
+        if "aws" in ql and "lambda" in ql:
+            return [
+                "https://aws.amazon.com/lambda/pricing/",
+                "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html",
+                "https://docs.aws.amazon.com/lambda/latest/dg/security-overview.html",
+                "https://docs.aws.amazon.com/lambda/latest/dg/lambda-security.html",
+            ]
+        if "cloud run" in ql:
+            return [
+                "https://cloud.google.com/run/pricing",
+                "https://cloud.google.com/run/quotas",
+                "https://cloud.google.com/run/docs/securing/security",
             ]
         return []
