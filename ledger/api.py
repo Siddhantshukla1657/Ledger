@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
-from .evidence import build_outline, is_person, open_evidence, title_date
+from .evidence import _ROLE_WORDS, build_outline, focus_sentences, is_person, key_fact, open_evidence, role_must, title_date
 from .exact import cited_topic, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
@@ -33,7 +33,7 @@ from .guard import (
 )
 from .index import IndexStore
 from .models import Block, PageRecord, WarningItem, _normalize_iso_date, _trim_why, block_kind
-from .providers import BIO_RE, ROLE_PAGE_RE, role_class, same_page_key
+from .providers import BIO_RE, NAMESAKE_RE, ROLE_PAGE_RE, role_class, same_page_key
 from .query import plan_query
 from .rank import compute_trust, on_topic_pages, rank_best_per_source, role_searches, sibling_urls, stem, tokenize
 from .trace import TraceEvent, TraceLog
@@ -304,8 +304,16 @@ def _title_named(page: PageRecord, query: str) -> bool:
     return bool(title) and title <= {stem(t) for t in tokenize(query)}
 
 
+def _named_pair(hits: list[Any], rest: list[Any], main: str, named: list[str], person_first: bool) -> list[Any]:
+    """The thing and the person it is named after: other people's pages only invite a mix-up."""
+    keys = [main, *(same_page_key(u) for u in named)]
+    thing = next((it for k in keys if k for it in rest if same_page_key(it[1].url) == k), None) or (rest[0] if rest else None)
+    pair = [*hits, *([thing] if thing else [])] if person_first else [*([thing] if thing else []), *hits]
+    return [(b, p, float(len(pair) - i)) for i, (b, p, _) in enumerate(pair)]
+
+
 def _people_first(
-    ranked: list[tuple[Block, PageRecord, float]], pages: list[PageRecord], people: list[str], query: str, subject: str = ""
+    ranked: list[tuple[Block, PageRecord, float]], pages: list[PageRecord], people: list[str], query: str, subject: str = "", named: list[str] | None = None
 ) -> list[tuple[Block, PageRecord, float]]:
     """Put the person the question describes where a reader will open them.
 
@@ -326,11 +334,15 @@ def _people_first(
     rest = [it for it in ranked if same_page_key(it[1].url) not in wanted]
     rest.sort(key=lambda it: same_page_key(it[1].url) != main)  # "the longest river in X" is this page
     if BIO_RE.search(query) or re.search(r"\b(?:nobel|laureates?)\b", query, re.I):
+        if hits and NAMESAKE_RE.search(query):
+            return _named_pair(hits, rest, main, named or [], person_first=True)
         # Without a known person, any biography beats a page that merely mentions one.
         if BIO_RE.search(query):
             rest.sort(key=lambda it: not is_person(it[1]))
         order = hits + rest
     else:
+        if hits and NAMESAKE_RE.search(query):
+            return _named_pair(hits, rest, main, named or [], person_first=False)
         order = rest[:1] + hits + rest[1:]  # the thing asked about, then its person
     return [(b, p, float(len(order) - i)) for i, (b, p, _) in enumerate(order)]
 
@@ -417,6 +429,7 @@ class LedgerEngine:
         # /inspect carries no role, so remember which role a page was ranked first for.
         self._role_hint: dict[str, str] = {}
         self._last_query: dict[str, str] = {}
+        self._also: set[tuple[str, str]] = set()  # (page, query) pairs that were not the first result
         self._late: set[asyncio.Future[Any]] = set()
 
     async def _fetch_and_index(
@@ -749,7 +762,7 @@ class LedgerEngine:
                 people = self.web_discoverer.people(query)
                 subject = self.web_discoverer.subject(query)
                 if people or subject or BIO_RE.search(query):
-                    ranked = _people_first(ranked, pages, people, query, subject)[:4]
+                    ranked = _people_first(ranked, pages, people, query, subject, self.web_discoverer.anchors(query))[:4]
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
         # When a question names a table row, keep only sources that show that row,
@@ -835,7 +848,13 @@ class LedgerEngine:
                 picks = deciding_sentences(page, query, 1)
                 if picks:
                     slim["why"] = _trim_why(render_sentences(page, picks).split("\n", 1)[1], 300)
+            elif used_web_search and "wikipedia.org" in page.url and not re.search(r"\b(?:nobel|laureates?)\b", query, re.I) and (said := key_fact(page, query)):
+                slim["why"] = _trim_why(said, 300)
+            elif used_web_search and (must := role_must(page, role)):
+                slim["why"] = _trim_why(focus_sentences(must[0].text, _ROLE_WORDS[role_class(role)[0]], 280), 300)
             if results:
+                if used_web_search and not re.search(r"\b(?:nobel|laureates?|architects?|design\w*)\b", query, re.I):
+                    self._also.add((normalize_url(page.url), " ".join(query.split())))
                 slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
             results.append(slim)
         if used_web_search and self.web_discoverer.keeps_order(query, role):
@@ -934,7 +953,7 @@ class LedgerEngine:
         hint = req.role or self._role_hint.get(normalize_url(page.url))
         if any(b.unverified_notice for b in page.blocks):
             warnings.append(WarningItem(kind="unverified_notice", detail="User reviews on this page contain an unverified notice; it is not official."))
-        outline = build_outline(page, req.query or "", slice_content, role=hint, official_release=self.web_discoverer.is_release(page.url))[: self.settings.max_outline_items]
+        outline = build_outline(page, req.query or "", slice_content, role=hint, official_release=self.web_discoverer.is_release(page.url), brief=(normalize_url(page.url), " ".join((req.query or "").split())) in self._also)[: self.settings.max_outline_items]
 
         payload = {
             "contract": CONTRACT,

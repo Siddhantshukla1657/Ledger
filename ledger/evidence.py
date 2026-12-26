@@ -132,7 +132,23 @@ def is_person(page: PageRecord) -> bool:
     return False
 
 
-def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRecord, float]]) -> list[Block]:
+def key_fact(page: PageRecord, query: str) -> str:
+    """One line for a result list: whom it is named after, when the person was born, the date asked for."""
+    if NAMESAKE_RE.search(query) and not is_person(page) and (b := naming_block(page)) is not None:
+        said = [s for s in sentences(b.text) if _NAMING_RE.search(s)]
+        if said:
+            return said[0]
+    rows = [b for b in page.blocks[:400] if b.table_id >= 0 and len([c for c in b.cells if c]) == 2 and _usable(b)]
+    asked = [re.compile(r"^born\b", re.I)] if is_person(page) else [row for q_re, row in _FACT_FAMILIES[:4] if q_re.search(query)] if _WHEN_RE.search(query) else []
+    for pat in asked:
+        for b in rows:
+            label, value = [c for c in b.cells if c][:2]
+            if pat.search(label) and _DATED_RE.search(value):
+                return f"{label}: {value}"
+    return ""
+
+
+def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRecord, float]], brief: bool = False) -> list[Block]:
     """Encyclopedia page: its opening paragraph, the infobox rows asked for, two best passages."""
     want = {stem(t) for t in tokenize(plan_query(query).core)}
     lead = opening_paragraph(page)
@@ -164,7 +180,7 @@ def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRe
     if NAMESAKE_RE.search(query) and not is_person(page) and (named := naming_block(page)) is not None and named not in out:
         out.insert(1 if lead is not None else 0, named)
     for b, _, _ in scored:
-        if sum(1 for x in out if x.table_id < 0) >= 3:
+        if sum(1 for x in out if x.table_id < 0) >= (2 if brief else 3):
             break
         if b not in out and b.block_type != "heading" and b.table_id < 0 and _usable(b) and len(b.text) > 40 and not _HATNOTE_RE.match(b.text):
             out.append(b)
@@ -261,6 +277,27 @@ def spec_sections(page: PageRecord, query: str) -> list[Block]:
     return out
 
 
+# What each kind of reader asks first: the free allowance, the largest size, whose key encrypts the data.
+_MUST = {
+    "finance": [
+        re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\b[^.]*\brequests\b", re.I),
+        # The same allowance in figures, where the first statement spells it out ("one million").
+        re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\s+\d[\d,.]*\s*(?:million|M)?\s+(?:free\s+)?requests\b", re.I),
+    ],
+    "engineering": [re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S)],
+    "security": [re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I)],
+}
+
+
+def role_must(page: PageRecord, role: str | None) -> list[Block]:
+    out: list[Block] = []
+    for pat in _MUST.get(role_class(role), []):
+        b = next((b for b in page.blocks if b.block_type != "heading" and _usable(b) and pat.search(" ".join(c for c in b.cells if c) if b.cells else b.text)), None)
+        if b is not None and b not in out:
+            out.append(b)
+    return out
+
+
 def role_facts(page: PageRecord, query: str, role: str) -> list[Block]:
     """The facts on a page that matter to one kind of reader.
 
@@ -295,9 +332,10 @@ def role_facts(page: PageRecord, query: str, role: str) -> list[Block]:
         shapes[shape] += 1
         s *= 1.0 / (0.6 + i / n)
         ranked.append((s, b))
-    out: list[Block] = []
-    used = 0
+    out: list[Block] = role_must(page, role)
+    used = sum(min(len(b.text), 450) for b in out)
     covered: set[str] = set()
+    ranked = [r for r in ranked if r[1] not in out]
     pool = sorted(ranked, key=lambda r: -r[0])[:80]
     while pool and len(out) < 12:
         def gain(r: tuple[float, Block]) -> float:
@@ -521,7 +559,7 @@ def slice_title(b: Block) -> str:
     return f"{b.heading_path[-1]} — {b.text}"
 
 
-def build_outline(page: PageRecord, query: str, content_of: Any, role: str | None = None, official_release: bool = False) -> list[dict[str, Any]]:
+def build_outline(page: PageRecord, query: str, content_of: Any, role: str | None = None, official_release: bool = False, brief: bool = False) -> list[dict[str, Any]]:
     """Best-evidence slice first, then a few alternatives. Small by design."""
     scored = score_blocks(query, [page], role=role) if (query or "").strip() else []
     if not scored:
@@ -555,7 +593,8 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
         text = render_evidence(page, spec, whole=True)
         return [_item(evidence_id(spec) + "-w", "section", "Relevant sections — " + slice_title(spec[0]), text)]
     facts = labelled_facts(page) if BIO_RE.search(query) or re.search(r"\b(?:nobel|laureates?)\b", query, re.I) else []
-    full = [] if facts else whole_short_page(page)
+    article = "wikipedia.org" in page.url and not plan.wants_table
+    full = [] if facts or (brief and article) or (page.is_official and role_must(page, role)) or (cited_topic(query) and is_opinion(page)) else whole_short_page(page)
     if full:
         chosen = []
     elif facts:
@@ -563,7 +602,7 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
     elif role and role != "anonymous" and (picked := role_facts(page, query, role)):
         chosen, as_role = picked, role
     elif "wikipedia.org" in page.url and not plan.wants_table:
-        chosen = article_facts(page, query, scored)
+        chosen = article_facts(page, query, scored, brief)
     else:
         chosen = pick_evidence(page, query, scored, role=role)
     if full:

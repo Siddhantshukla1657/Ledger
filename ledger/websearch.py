@@ -363,11 +363,13 @@ class WebDiscoverer:
         if rep == "us":
             # Supreme Court opinions: the usual public texts first, the reporter's own text as backup.
             # (Cornell prints a bare list of cases at some of these addresses; find() drops it.)
-            out = [
-                f"https://supreme.justia.com/cases/federal/us/{vol}/{page}/",
-                f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}",
-                *out,
-            ]
+            cornell = f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}"
+            listing = await self.fetcher.get(cornell, deadline=deadline, allow_js=False)
+            if re.search(rf"Cases\s+for\s+{vol}\s+U\.?\s?S", listing.body or ""):
+                # Several entries share this citation: the first is the opinion itself.
+                m2 = re.search(rf'href=["\'](?:https://www\.law\.cornell\.edu)?(/supremecourt/text/{vol}/{page}/[^"\'#?]+)', listing.body or "")
+                cornell = f"https://www.law.cornell.edu{m2.group(1)}" if m2 else ""
+            out = [f"https://supreme.justia.com/cases/federal/us/{vol}/{page}/", *([cornell] if cornell else []), *out]
         return out
 
     async def _discover_releases(self, query: str, deadline: Deadline) -> list[str]:

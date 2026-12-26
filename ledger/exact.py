@@ -206,6 +206,10 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
         title = set(_stems(re.sub(r"\s*[-–|]\s*Wikipedia.*$", "", page.title or ""))) if not plan.statement else set()
         # "2018 FIFA World Cup Group D" is a worse home for the answer than "2018 FIFA World Cup".
         score += 0.4 * len(title & q_set) - 0.6 * len(title - q_set)
+        if re.search(r"\b(?:qualification|qualifying|qualifiers?|group\s+[A-Z]|squads?|knockout|play-?offs?)\b", page.title or "", re.I) and title - q_set:
+            score -= 5.0  # a page on one part of the event: its rows count other matches
+        elif len(title) >= 3 and title <= q_set and re.search(r"\d{4}", page.title or ""):
+            score += 2.0  # the article the question names
         score -= 1.5 * len((name_set | title) & neg)
         if plan.statement:
             where = f"{name} {page.title if first.table_id == 0 else ''} {heads}".lower()
@@ -234,7 +238,7 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
                 # The same team stands in a group table (3 played) and in the full one (7 played).
                 at = next((i for i, h in enumerate(first.col_headers) if re.fullmatch(r"\W*(?:Pld|MP|GP|P|Played|Matches(?:\s+played)?|Games(?:\s+played)?)\W*", h, re.I)), -1)
                 if 0 <= at < len(first.cells) and (m := re.match(r"\d{1,2}\b", first.cells[at])):
-                    score += 0.8 * min(10, int(m.group(0)))
+                    score += 0.8 * min(7, int(m.group(0)))
         if plan.statement and not cols and len(asked := _dates(plan.core)) == 1:
             # No year above the columns: statements print the reporting year first.
             year = next(iter(asked))[:4]
@@ -397,7 +401,15 @@ def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tup
     topic = cited_topic(query)
     want = set(_stems(topic or plan_query(query).core))
     pool: list[tuple[Block, int, str, set[str]]] = []
-    for b in page.blocks:
+    body = page.blocks
+    if topic:
+        # Some texts print the reporter's syllabus and the lawyers' names above the opinion, and notes below it.
+        start = next((i for i, b in enumerate(body) if _DELIVERED_RE.search(b.text)), -1)
+        if 0 <= start < 0.6 * len(body):
+            body = body[start + 1 :]
+        end = next((i for i, b in enumerate(body) if re.match(r"\W*footnotes?\W*$", b.text, re.I)), len(body))
+        body = body[:end] if end > 5 else body
+    for b in body:
         part = (b.heading_path[0] if b.heading_path else "").lower()
         if b.block_type == "heading" or "dissent" in part or "concur" in part or "head matter" in part:
             continue
@@ -420,7 +432,40 @@ def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tup
             gain *= 1.35
         ranked.append((gain, b, i))
     ranked.sort(key=lambda r: -r[0])
-    return [(b, i) for _, b, i in ranked[:limit]]
+    picks = [(b, i) for _, b, i in ranked[:limit]]
+    if not topic:
+        return picks
+    held = _holding(pool, want)
+    strong = held[1] >= 2
+    extra = [p for p in held[0] if p not in picks] if not strong else held[0]
+    return [*extra, *(p for p in picks if p not in extra)] if strong else [*picks, *extra]
+
+
+_DELIVERED_RE = re.compile(r"\bdelivered\s+the\s+(?:unanimous\s+)?opinion\s+of\s+the\s+Court\b", re.I)
+_HOLD_RE = re.compile(r"\b(?:we|the\s+court)\s+(?:\w+,?\s+){0,2}(?:hold|holds|conclude|concludes)\b", re.I)
+
+
+def _holding(pool: list[tuple[Block, int, str, set[str]]], want: set[str]) -> tuple[list[tuple[Block, int]], int]:
+    """The passage where the court states its conclusion: "We conclude ...", the sentence after it, "we hold ...".
+
+    The sentence that decides a claim often stands right there in words of its own
+    and shares few of them with the search.
+    """
+    best: list[tuple[Block, int]] = []
+    best_s = (0, 0)
+    for at, (b, i, s, toks) in enumerate(pool):
+        if not _HOLD_RE.search(s):
+            continue
+        run = [(b, i, s, toks)]
+        for x in pool[at + 1 : at + 3]:
+            if x[0] is not b:
+                break
+            run.append(x)
+        seen = set().union(*(r[3] for r in run)) & want
+        score = (len(seen), sum(1 for r in run if _HOLD_RE.search(r[2])))
+        if score > best_s:
+            best, best_s = [(r[0], r[1]) for r in run], score
+    return best, best_s[0]
 
 
 def sentences_id(picks: list[tuple[Block, int]]) -> str:

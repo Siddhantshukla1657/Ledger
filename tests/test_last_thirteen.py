@@ -189,3 +189,80 @@ def test_panel_of_a_visible_tab_row_is_page_text():
     seen = lambda h: "one million" in " ".join(b.text for b in extract_page("https://a.org/", "https://a.org/", h, "anonymous", Settings(), False).blocks)
     assert seen(body.format(tabs=tabs, role="role='tabpanel'"))
     assert not seen(body.format(tabs="", role="role='tabpanel'")) and not seen(body.format(tabs=tabs, role=""))
+
+
+# ---- the last four
+
+def test_croatia_beside_qualifying_and_group_pages():
+    group = tbl("", LG, [(1, "Croatia", 3, 3, 0, 0, 7, 1, "+6", 9), (2, "Argentina", 3, 1, 1, 1, 3, 5, "−2", 4)])
+    qual = tbl("", LG, [(1, "Iceland", 10, 7, 1, 2, 16, 7, "+9", 22), (2, "Croatia", 10, 6, 2, 2, 15, 4, "+11", 20)])
+    final = tbl("", ["Pos", "Grp", *LG[1:], "Final result"], [(1, "C", "France", 7, 6, 1, 0, 14, 6, "+8", 19, "Champions"), (2, "D", "Croatia", 7, 4, 2, 1, 14, 9, "+5", 14, "Runners-up")])
+    pages = {"2018 FIFA World Cup": f"<h2>Group stage</h2><h3>Group D</h3>{group}<h2>Statistics</h2><h3>Tournament ranking</h3>{final}",
+             "2018 FIFA World Cup qualification – UEFA Group I": f"<h2>Standings</h2>{qual}", "2018 FIFA World Cup Group D": f"<h2>Standings</h2>{group}",
+             "2018 FIFA World Cup knockout stage": f"<h2>Qualified teams</h2>{group}", "2018 FIFA World Cup final": f"<h2>Route to the final</h2><h3>Final standings</h3>{group}"}
+    from ledger.config import Settings
+    from ledger.exact import exact_rows, render_rows
+    from ledger.extract import extract_page
+    q = "2018 FIFA World Cup final standings all rounds Croatia GF goals for"
+    hits = []
+    for t, h in pages.items():
+        u = "https://en.wikipedia.org/wiki/" + t.replace(" ", "_")
+        page = extract_page(u, u, wiki(t, h), "anonymous", Settings(), False)
+        hits.append((exact_rows(page, q), page))
+    best, page = max(hits, key=lambda x: x[0].score)
+    assert page.title.startswith("2018 FIFA World Cup - ") and render_rows(page, best.blocks, best.cols).splitlines()[1:] == ["Croatia — GF: 14"], [(h.score, p.title) for h, p in hits]
+
+
+CORNELL = "https://www.law.cornell.edu/supremecourt/text/347/483"
+LIST2 = LISTING.replace("<p>BROWN ET AL.", "<ul><li><a href='/supremecourt/text/347/483/USSC_PRO_347_483_1'>BROWN ET AL.</a></li><li><a href='/supremecourt/text/347/483/USSC_PRO_347_483_1-2'>BRIGGS</a></li></ul><p>BROWN ET AL.")
+SYLLABUS = ["Segregation of white and Negro children in the public schools of a State solely on the basis of race, pursuant to state laws permitting or requiring such segregation, denies to Negro children the equal protection of the laws. Pp. 486-496.",
+            "(d) Segregation of children in public schools solely on the basis of race deprives children of the minority group of equal educational opportunities, even though the physical facilities may be equal. Pp. 493-494.", "Robert L. Carter argued the cause for appellants in No. 1. " * 6, "MR. CHIEF JUSTICE WARREN delivered the opinion of the Court."]
+NOTES = ["Footnotes:", "Segregation in Boston public schools was eliminated in 1855. Mass. Acts 1855, c. 256. But elsewhere in the North segregation in public education has persisted in some communities until recent years."]
+KANSAS = ("\"Segregation of white and colored children in public schools has a detrimental effect upon the colored children. Segregation with the sanction of law, therefore, has a tendency to [retard] the educational and mental development of negro children "
+          "and to deprive them of some of the benefits they would receive in a racial[ly] integrated school system.\"")
+BROWN_FULL = BROWN.split("\n")[:-1] + [KANSAS] + ["Any language [347 U.S. 495] in Plessy v. Ferguson contrary to this finding is rejected. " + BROWN.split("\n")[-1].replace("We conclude that, in", "We conclude that in")]
+
+
+@pytest.mark.parametrize("tail", ["racially segregated public schools equal educational facilities", "racially segregated public schools", "racially segregated public education"])
+def test_brown_opinion_behind_cornells_list(tail):
+    opinion = "<html><head><title>BROWN ET AL. v. BOARD OF EDUCATION OF TOPEKA ET AL. | Supreme Court | US Law | LII / Legal Information Institute</title></head><body><h1>BROWN ET AL. v. BOARD OF EDUCATION OF TOPEKA ET AL.</h1>" + "".join(f"<p>{x}</p>" for x in SYLLABUS + BROWN_FULL + NOTES) + "</body></html>"
+    c, _ = app_with({CORNELL: LIST2, CORNELL + "/USSC_PRO_347_483_1": opinion, **reported(347, 483, "Brown v. Board of Education", "\n".join(BROWN_FULL + NOTES[1:]))})
+    results, opened = agent(c, "Brown v. Board of Education, 347 U.S. 483 (1954) majority opinion " + tail)
+    assert [r["url"].rsplit("/", 1)[-1] for r in results] == ["USSC_PRO_347_483_1", "0483-01.json"]
+    for _, text in opened:
+        assert "Separate educational facilities are inherently unequal." in text.split("\n")[:5], text
+    assert "Boston" not in opened[0][1].split("\n[")[0]  # a footnote, not the opinion
+    assert "no place" in results[0]["why"] or "inherently unequal" in results[0]["why"], results[0]["why"]
+
+
+def test_namesake_pages_only_and_short(monkeypatch):
+    giacconi = art("Riccardo Giacconi", [("Born", "6 October 1931 Genoa, Italy"), ("Known for", "Astrophysics")], "Riccardo Giacconi (October 6, 1931 – December 9, 2018) was an Italian-American astrophysicist whose biography is tied to the Chandra X-ray Observatory, named in 1998.", *FILL)
+    for t, b in {**HARD, "Riccardo Giacconi": giacconi}.items():
+        monkeypatch.setitem(WIKI, t, b)
+    c, _ = world()
+    results, opened = agent(c, "birth year of the astrophysicist Chandra X-ray Observatory is named for biography")
+    assert [r["url"].rsplit("/", 1)[-1] for r in results] == ["Subrahmanyan_Chandrasekhar", "Chandra_X-ray_Observatory"]
+    assert results[0]["why"].startswith("Born: 19 October 1910") and "named after" in results[1]["why"], results
+    results, _ = agent(c, "Chandra X-ray Observatory NASA namesake origin of name")
+    assert [r["url"].rsplit("/", 1)[-1] for r in results] == ["Chandra_X-ray_Observatory", "Subrahmanyan_Chandrasekhar"]
+    results, opened = agent(c, "Spitzer Space Telescope NASA launch year mission history")
+    assert results[0]["why"].startswith("Launch date: 25 August 2003")
+
+
+BR = "<div><p>The monthly request price is $0.20 per one million requests and the free tier provides 1 million requests per month.<br>Total requests – Free tier requests = monthly billable requests<br><span>3 million requests – 1 million free tier requests = 2 million monthly billable requests</span><br>Monthly request charges = 2M * $0.2/M = $0.40</p></div>"
+
+
+def test_lambda_facts_come_first_for_each_reader():
+    pad = "".join(f"<p>Lambda paragraph {i} about price, cost, requests per month, memory in MB, limits, keys, encryption at rest and patching, at ${i}.00 per million requests.</p>" for i in range(150))
+    price = ("<title>AWS Lambda Pricing</title><body><h1>AWS Lambda pricing</h1><h2>Lambda Event Functions Pricing</h2><div>Lambda Event Functions are priced based on the number of requests served and the duration your code runs, measured in GB-seconds. "
+             "You choose the memory allocated to your function and get proportional CPU and resources. The free tier includes one million requests and 400,000 GB-seconds per month.</div>" + pad + "<h2>Example 1</h2>" + BR + "</body>")
+    quota = "<title>Lambda quotas - AWS Lambda</title><body><h1>Lambda quotas</h1><p>A single function can use up to 10,240 MB of memory.</p>" + pad + tbl("", ["Resource", "Quota"], [("Function memory allocation", "128 MB to 10,240 MB, in 1-MB increments."), ("/tmp directory storage", "Between 512 MB and 10,240 MB")]) + "</body>"
+    rest = "<title>Data encryption at rest for AWS Lambda - AWS Lambda</title><body><h1>Data encryption at rest for AWS Lambda</h1><p>AWS Lambda always provides at-rest encryption.</p><p>You can optionally configure Lambda to use a customer managed key to encrypt your <a href='e'>environment variables</a>, <a href='z'>.zip deployment packages</a>, and durable execution data.</p><pre>{ \"kmsKeyArn\": \"arn\" }</pre></body>"
+    c, _ = app_with({"https://aws.amazon.com/lambda/pricing/": price, "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html": quota, "https://docs.aws.amazon.com/lambda/latest/dg/security-encryption-at-rest.html": rest})
+    for role, facts in {"finance": ["one million requests", "free tier provides 1 million requests per month"], "engineering": ["Function memory allocation", "10,240 MB"], "security": ["optionally", "customer managed key", "environment variables"]}.items():
+        f = post(c, "/find", query="AWS Lambda launch review", role=role, freshness=None)["results"][0]
+        i = post(c, "/inspect", url=f["url"], query="AWS Lambda launch review")["outline"][0]
+        text = post(c, "/open", url=f["url"], slice_id=i["slice_id"])["content"]
+        for x in facts:
+            assert x in text[:1100], (role, text[:1300])
+        assert facts[0 if role != "security" else 1] in f["why"], (role, f["why"])
