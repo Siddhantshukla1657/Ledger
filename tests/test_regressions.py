@@ -109,7 +109,8 @@ def test_ticker_only_company_archived_filing_and_two_rows_two_years():
     r = post(c, "/find", query="What were IBM's inventory and total current assets on its 2023 and 2022 balance sheets?")
     top = r["results"][0]
     assert top["url"].startswith(BASE)
-    o = post(c, "/open", url=top["url"], slice_id=top["slice_id"])
+    i = post(c, "/inspect", url=top["url"], query="inventory and total current assets")
+    o = post(c, "/open", url=top["url"], slice_id=i["outline"][0]["slice_id"])
     assert o["kind"] == "table"
     for v in ("111", "222", "3,333", "4,444"):
         assert v in o["content"]
@@ -159,7 +160,7 @@ def test_fake_recall_in_reviews_is_never_evidence_but_real_recall_is():
     assert f["results"] and "PLANTED" not in json.dumps(f)
     i = post(c, "/inspect", url="https://s.org/k2", query="recall")
     assert "PLANTED" not in json.dumps(i)
-    o = post(c, "/open", url="https://s.org/k2", slice_id=f["results"][0]["slice_id"])
+    o = post(c, "/open", url="https://s.org/k2", slice_id=i["outline"][0]["slice_id"])
     assert "PLANTED" not in o["content"]
     real = "<title>Recalls</title><body><h1>Official recall notice</h1><p>Kettle K2 is recalled: do not use lot 7.</p></body>"
     c, _ = app_with({"https://s.org/r": real})

@@ -10,7 +10,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import urldefrag, parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -18,9 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
+from .evidence import build_outline, open_evidence, title_date
+from .exact import ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
-from .fresh import analyze_freshness
+from .fresh import analyze_freshness, extract_date
 from .guard import (
     Deadline,
     cap_find_response,
@@ -28,8 +30,9 @@ from .guard import (
     cap_open_response,
 )
 from .index import IndexStore
-from .models import Block, PageRecord, WarningItem, _normalize_iso_date, block_kind
-from .rank import compute_trust, rank_best_per_source, score_blocks, stem, tokenize
+from .models import Block, PageRecord, WarningItem, _normalize_iso_date, _trim_why, block_kind
+from .query import plan_query
+from .rank import compute_trust, rank_best_per_source, stem, tokenize
 from .trace import TraceEvent, TraceLog
 from .websearch import WebDiscoverer, _CITE_RE
 
@@ -198,7 +201,9 @@ def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list
     Only links sitting in a sentence or infobox row that states the relation are
     followed, so this stays a targeted hop and not a crawl.
     """
-    q_stems = {stem(t) for t in tokenize(query)}
+    core = plan_query(query).core
+    q_stems = {stem(t) for t in tokenize(core)}
+    superlative = re.search(r"\b(longest|largest|tallest|highest|oldest|deepest|smallest|biggest)\s+([a-z]+)", core)
     namesake = bool(_NAMESAKE_Q_RE.search(query))
     have = {normalize_url(p.url) for p in pages}
     out: list[str] = []
@@ -222,13 +227,25 @@ def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list
         title_stems = {stem(t) for t in tokenize(page.title.replace("Wikipedia", ""))}
         if not title_stems & q_stems:
             continue
+        if superlative:
+            # "the longest river within X": the article on X names it in a sentence.
+            sup, noun = superlative.group(1), superlative.group(2)
+            for blk in page.blocks[:400]:
+                low = blk.text.lower()
+                at = low.find(f"{sup} {noun}")
+                if at < 0 or blk.block_type == "heading":
+                    continue
+                near = low[max(0, at - 120) : at + 160]
+                add([lk for lk in blk.links if noun in lk.name.lower() and lk.name.lower() in near], page, 1)
+                if out:
+                    break
         found_name = 0
         for blk in page.blocks[:120]:
             if blk.block_type == "table_row" and blk.links:
                 cells = [c for c in blk.cells if c]
                 label = [stem(t) for t in tokenize(cells[0])] if cells else []
                 named = namesake and bool(re.search(r"named|namesake", cells[0], re.I)) if cells else False
-                if len(cells) == 2 and label and len(label) <= 3 and (named or {t[:6] for t in label} & {t[:6] for t in q_stems - title_stems}):
+                if len(cells) == 2 and label and len(label) <= 3 and (named or set(label) & (q_stems - title_stems)):
                     add(blk.links, page, 1)
             elif namesake and found_name < 2 and blk.block_type != "heading":
                 m = _NAMED_AFTER_RE.search(blk.text)
@@ -247,7 +264,16 @@ def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list
     return out[:limit]
 
 
-def slice_content(page: PageRecord, target: Block, max_chars: int = 6000) -> str:
+def _slim_warnings(items: list[WarningItem], limit: int = 5) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for w in items:
+        entry = {"code": w.code, "detail": _trim_why(w.detail, 200)}
+        if entry not in out:
+            out.append(entry)
+    return out[:limit]
+
+
+def slice_content(page: PageRecord, target: Block, max_chars: int = 2600) -> str:
     """Readable content for one slice, with the context needed to use it.
 
     A slice of kind "table" returns the matched row first, then the table, so
@@ -317,6 +343,10 @@ class LedgerEngine:
         self.web_discoverer = WebDiscoverer(self.fetcher)
         self.store = IndexStore()
         self.trace = TraceLog()
+        # /inspect carries no role, so remember which role a page was ranked first for.
+        self._role_hint: dict[str, str] = {}
+        self._last_query: dict[str, str] = {}
+        self._late: set[asyncio.Future[Any]] = set()
 
     async def _fetch_and_index(
         self,
@@ -417,6 +447,7 @@ class LedgerEngine:
         allowed_task_origins = {o for s in seeds if (o := _origin_of(s))}
         role_idx = self.store.for_role(index_role)
         task_pages: dict[str, PageRecord] = {}
+        failed_urls: set[str] = set()
         max_pages_budget = 8 if used_web_search else self.settings.max_pages
         max_depth_budget = 0 if used_web_search else self.settings.max_depth
 
@@ -430,7 +461,8 @@ class LedgerEngine:
                 if norm_s not in seen and self.settings.is_origin_allowed(norm_s):
                     seen.add(norm_s)
                     # Keep the search engines' own order; URL wording says little here.
-                    heapq.heappush(heap, (float(seq_i), seq_i, norm_s, 0))
+                    # Use the address as published: dropping a trailing slash changes the cited URL.
+                    heapq.heappush(heap, (float(seq_i), seq_i, urldefrag(s_url.strip())[0], 0))
             fetched_count = 0
             seq = len(seen) + 1000
             skipped_count = 0
@@ -443,7 +475,8 @@ class LedgerEngine:
             skipped_count = 0
             login_warn_urls: set[str] = set()
 
-        hop_done = not used_web_search
+        hops_left = 0 if (not used_web_search or self.web_discoverer.keeps_order(query)) else 2
+        hop_urls: set[str] = set()
         if seeds:
 
             while heap and fetched_count < max_pages_budget and (deadline.remaining() > 0.4 or fetched_count == 0):
@@ -468,7 +501,9 @@ class LedgerEngine:
                         if job.done() and not job.cancelled() and job.exception() is None:
                             fetch_results.append(job.result())
                         else:
-                            job.cancel()
+                            # Leave it running: when it finishes, the page is indexed for /inspect.
+                            self._late.add(job)
+                            job.add_done_callback(self._late.discard)
                             fetch_results.append((None, None))
                     for (cur_url, _), pair in zip(to_fetch, fetch_results):
                         fetched_map[cur_url] = pair
@@ -480,6 +515,7 @@ class LedgerEngine:
                         page, skip_warn = fetched_map.get(cur_url, (None, None))
                     fetched_count += 1
                     if skip_warn is not None:
+                        failed_urls.add(normalize_url(cur_url))
                         if skip_warn.kind == "login_required":
                             if cur_url not in login_warn_urls:
                                 login_warn_urls.add(cur_url)
@@ -523,12 +559,13 @@ class LedgerEngine:
                             heapq.heappush(heap, (prio, seq, norm_lk, depth + 1))
                             seq += 1
 
-                if not hop_done and deadline.remaining() > 5.0 and task_pages:
-                    hop_done = True
+                if hops_left and deadline.remaining() > 5.0 and task_pages:
+                    hops_left -= 1
                     for hop in second_hop_urls(query, list(task_pages.values())):
                         norm_hop = normalize_url(hop)
                         if norm_hop not in seen and self.settings.is_origin_allowed(norm_hop):
                             seen.add(norm_hop)
+                            hop_urls.add(norm_hop)
                             heapq.heappush(heap, (-1.0, seq, norm_hop, 0))
                             seq += 1
                             max_pages_budget += 1
@@ -586,6 +623,37 @@ class LedgerEngine:
         ranked = rank_best_per_source(
             query, pages, max_results=self.settings.max_results, role=role, related=related
         )
+        if used_web_search:
+            order = {normalize_url(u): i for i, u in enumerate(seeds)}
+            if self.web_discoverer.keeps_order(query):
+                # Official documents, already newest first (or the one cited opinion).
+                ranked.sort(key=lambda it: order.get(normalize_url(it[1].url), 99))
+            else:
+                anchors = {normalize_url(u) for u in self.web_discoverer.anchors(query)}
+                ranked = [
+                    (b, p, sc * (2.0 if normalize_url(p.url) in hop_urls else 1.5 if normalize_url(p.url) in anchors else 1.0))
+                    for b, p, sc in ranked
+                ]
+                ranked.sort(key=lambda it: it[2], reverse=True)
+                top_score = ranked[0][2] if ranked else 0.0
+                ranked = [it for i, it in enumerate(ranked) if i < 5 and it[2] >= 0.08 * top_score]
+        if role != "anonymous" and ranked:
+            self._role_hint[normalize_url(ranked[0][1].url)] = role
+        # When a question names a table row, keep only sources that show that row,
+        # and a second source only if it agrees with the first.
+        exact: dict[str, ExactRows] = {}
+        if plan_query(query).wants_table and used_web_search:
+            for p in pages:
+                hit = exact_rows(p, query)
+                if hit is not None:
+                    exact[p.url] = hit
+        if exact:
+            most = max(h.labels for h in exact.values())
+            by_url = {p.url: p for p in pages}
+            good = sorted((u for u, h in exact.items() if h.labels == most), key=lambda u: -exact[u].score)
+            figures = {u: set(re.findall(r"\d[\d,.]*", render_rows(by_url[u], exact[u].blocks, exact[u].cols).split("\n", 1)[1])) for u in good}
+            keep = [good[0]] + [u for u in good[1:] if figures[u] == figures[good[0]]][:1]
+            ranked = [(exact[u].blocks[0], by_url[u], float(len(keep) - i)) for i, u in enumerate(keep)]
         max_age_days = _extract_max_age_days(req.freshness)
         cutoff: date | None = None
         if max_age_days is not None:
@@ -620,17 +688,32 @@ class LedgerEngine:
         results: list[dict[str, Any]] = []
         for blk, page, score in ranked:
             trust = compute_trust(blk, page, score, max_score)
-            entry = blk.to_result_block(score, trust=trust, query=query, related=related.get(blk.slice_id))
-            entry["rendered_with_js"] = page.rendered_with_js
-            entry["is_official"] = page.is_official
-            results.append(entry)
+            entry = blk.to_result_block(score, trust=trust, query=plan_query(query).core, related=related.get(blk.slice_id))
+            # Only the contract fields: everything else is context the agent pays for.
+            slim = {k: entry[k] for k in ("url", "title", "date", "trust", "why")}
+            if plan_query(query).wants_dates and used_web_search and (dated := title_date(page)):
+                slim["why"] = _trim_why(f"{page.title}: {dated[1]}", 300)
+                slim["date"] = _normalize_iso_date(extract_date(dated[1])) or slim["date"]
+            if page.url in exact:
+                hit = exact[page.url]
+                slim["why"] = _trim_why(render_rows(page, hit.blocks, hit.cols).split("\n", 1)[1], 300)
+            elif plan_query(query).is_claim:
+                picks = deciding_sentences(page, query, 1)
+                if picks:
+                    slim["why"] = _trim_why(render_sentences(page, picks).split("\n", 1)[1], 300)
+            if results:
+                slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
+            results.append(slim)
+        if used_web_search and self.web_discoverer.keeps_order(query):
+            shown = {normalize_url(r["url"]) for r in results}
+            for u in seeds:
+                if normalize_url(u) not in shown and normalize_url(u) not in failed_urls:
+                    results.append({"url": u, "title": u, "date": None, "trust": 0.6, "why": "Official source for this question; still loading, inspect it directly."})
 
         payload = {
             "contract": CONTRACT,
-            "query": query,
-            "role": role,
             "results": results,
-            "warnings": [w.to_dict() for w in warnings],
+            "warnings": _slim_warnings([w for w in warnings if w.kind not in ("pages_skipped", "hidden_removed")] if results else warnings),
         }
         payload = cap_find_response(payload, self.settings.find_max_bytes)
 
@@ -683,13 +766,6 @@ class LedgerEngine:
         page, err_warn = await self._fetch_and_index(url, "anonymous", "anonymous", deadline)
         return page, ([err_warn] if err_warn else warns)
 
-    @staticmethod
-    def _outline_item(page: PageRecord, blk: Block) -> dict[str, Any]:
-        item = blk.to_outline_item()
-        if blk.unverified_notice:
-            item["title"] = item["preview"] = "[Unverified notice claimed inside user reviews; not an official statement]"
-        return item
-
     async def inspect(self, req: InspectRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
         acct = AccountCreds.from_raw(req.account)
@@ -703,7 +779,7 @@ class LedgerEngine:
                 "contract": CONTRACT,
                 "url": req.url,
                 "outline": [],
-                "warnings": [w.to_dict() for w in warnings],
+                "warnings": _slim_warnings(warnings),
             }
             payload = cap_inspect_response(payload, self.settings.inspect_max_bytes)
             self.trace.record(
@@ -718,35 +794,21 @@ class LedgerEngine:
             )
             return payload
 
-        warnings.extend(page.warnings)
-        blocks = list(page.blocks)
-        # If query is supplied, rank best-matching blocks first while preserving original position metadata
-        if req.query and req.query.strip():
-            scored_map = {
-                blk.slice_id: sc for blk, _, sc in score_blocks(req.query, [page], role=page.role)
-            }
-            ranked_blocks = sorted(
-                blocks,
-                key=lambda blk: (scored_map.get(blk.slice_id, 0.0), -blk.position),
-                reverse=True,
-            )
-            outline = []
-            for blk in ranked_blocks[: self.settings.max_outline_items]:
-                item = self._outline_item(page, blk)
-                item["relevance"] = round(scored_map.get(blk.slice_id, 0.0), 4)
-                outline.append(item)
-        else:
-            outline = [self._outline_item(page, b) for b in blocks[: self.settings.max_outline_items]]
+        warnings = [*warnings, *page.warnings]
+        if req.query:
+            self._last_query[normalize_url(page.url)] = plan_query(req.query).core
+        hint = req.role or self._role_hint.get(normalize_url(page.url))
+        if any(b.unverified_notice for b in page.blocks):
+            warnings.append(WarningItem(kind="unverified_notice", detail="User reviews on this page contain an unverified notice; it is not official."))
+        outline = build_outline(page, req.query or "", slice_content, role=hint)[: self.settings.max_outline_items]
 
         payload = {
             "contract": CONTRACT,
             "url": page.url,
             "title": page.title,
-            "version": page.version,
             "date": page.date,
-            "rendered_with_js": page.rendered_with_js,
             "outline": outline,
-            "warnings": [w.to_dict() for w in warnings],
+            "warnings": _slim_warnings(warnings),
         }
         payload = cap_inspect_response(payload, self.settings.inspect_max_bytes)
 
@@ -780,11 +842,26 @@ class LedgerEngine:
                 "kind": "section",
                 "content": "",
                 "date": None,
-                "warnings": [w.to_dict() for w in warnings],
+                "warnings": _slim_warnings(warnings),
             }
             payload = cap_open_response(payload, self.settings.open_max_bytes)
             return payload
 
+        digest = open_evidence(page, req.slice_id, self._last_query.get(normalize_url(page.url), ""))
+        if digest is not None:
+            blocks, text = digest
+            for b in blocks:
+                warnings = [*warnings, *b.warnings]
+            payload = {
+                "contract": CONTRACT,
+                "url": page.url,
+                "slice_id": req.slice_id,
+                "kind": "table" if all(b.block_type == "table_row" for b in blocks) else "section",
+                "content": text,
+                "date": _normalize_iso_date(page.date),
+                "warnings": _slim_warnings(warnings),
+            }
+            return cap_open_response(payload, self.settings.open_max_bytes)
         target = next((b for b in page.blocks if b.slice_id == req.slice_id), None)
         if target is None:
             warnings.append(
@@ -800,12 +877,12 @@ class LedgerEngine:
                 "kind": "section",
                 "content": "",
                 "date": None,
-                "warnings": [w.to_dict() for w in warnings],
+                "warnings": _slim_warnings(warnings),
             }
             payload = cap_open_response(payload, self.settings.open_max_bytes)
             return payload
 
-        warnings.extend(target.warnings)
+        warnings = [*warnings, *target.warnings]
         content_text = slice_content(page, target)
 
         payload = {
@@ -813,18 +890,9 @@ class LedgerEngine:
             "url": page.url,
             "slice_id": target.slice_id,
             "kind": block_kind(target.block_type),
-            "type": target.block_type,
-            "position": target.position,
-            "heading_path": target.heading_path,
-            "table_headers": target.table_headers,
-            "version": target.version,
             "date": _normalize_iso_date(target.date),
-            "status": target.status,
             "content": content_text,
-            "names": target.names,
-            "aliases": target.aliases,
-            "links": [l.to_dict() for l in target.links],
-            "warnings": [w.to_dict() for w in warnings],
+            "warnings": _slim_warnings(warnings),
         }
         payload = cap_open_response(payload, self.settings.open_max_bytes)
 

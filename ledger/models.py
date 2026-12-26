@@ -154,6 +154,8 @@ class Block:
     status: str = "current"  # current | superseded | conflict | flagged
     table_id: int = -1  # rows of the same table share an id (>= 0)
     cells: list[str] = field(default_factory=list)
+    col_headers: list[str] = field(default_factory=list)  # one per cell, "" if none
+    unit_note: str = ""
     caption: str = ""
     is_ugc: bool = False  # inside a review/comment container
     unverified_notice: bool = False  # "official" notice asserted by a reviewer

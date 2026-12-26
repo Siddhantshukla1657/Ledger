@@ -6,8 +6,11 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
+from urllib.parse import urlparse
 
 from .models import Block, PageRecord
+from .query import plan_query
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOPWORDS = {
@@ -58,7 +61,7 @@ _SERP_URL_RE = re.compile(r"(?:^https?://search-[^/]+/|[?&](?:q|query|search)=)"
 
 
 def tokenize(text: str) -> list[str]:
-    low = (text or "").lower()
+    low = (text or "").lower().replace("’", "'").replace("‑", "-").replace("–", "-").replace("—", " ")
     if not low.isascii():
         low = unicodedata.normalize("NFKD", low).encode("ascii", "ignore").decode()
     tokens = _TOKEN_RE.findall(low)
@@ -66,13 +69,30 @@ def tokenize(text: str) -> list[str]:
     return filtered or tokens
 
 
+_SYNONYM_STEMS = {
+    "architect": "design", "birth": "born", "establish": "found", "inaugur": "open", "lawyer": "counsel", "attorney": "counsel",
+}
+_SUFFIXES = ("ation", "ated", "ate", "ing", "ion", "ed", "al", "er", "or", "ly", "y", "e")
+
+
+@lru_cache(maxsize=50000)
 def stem(token: str) -> str:
-    """Fold simple plurals so "medal" matches "medals" and "inventory" matches "inventories"."""
-    if len(token) > 4 and token.endswith("ies"):
-        return token[:-3] + "y"
-    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
-        return token[:-1]
-    return token
+    """Small stemmer: medals/medal, inventories/inventory, segregated/segregation."""
+    t = token
+    if t.isdigit():
+        return t
+    if len(t) > 4 and t.endswith("ies"):
+        t = t[:-3] + "y"
+    elif len(t) > 3 and t.endswith("s") and not t.endswith(("ss", "us", "is")):
+        t = t[:-1]
+    for _ in range(2):
+        for suf in _SUFFIXES:
+            if t.endswith(suf) and len(t) - len(suf) >= 4:
+                t = t[: -len(suf)]
+                break
+        else:
+            break
+    return _SYNONYM_STEMS.get(t, t)
 
 
 _RECENCY_RE = re.compile(r"\b(?:latest|newest|current(?:ly)?|now|today|recent|most\s+recent|up[- ]to[- ]date)\b", re.I)
@@ -247,6 +267,96 @@ def compute_trust(block: Block, page: PageRecord, score: float, max_score: float
     return max(0.05, min(1.0, trust))
 
 
+_FIRST_HAND_RE = re.compile(
+    r"\b(?:i|we)\s+(?:\w+\s+)?(?:ran|tested|measured|timed|benchmarked|pushed|loaded|compared|tried|put|set\s+up|recorded)\b"
+    r"|\b(?:my|our)\s+(?:tests?|benchmarks?|results|measurements|setup|server)\b|\btest\s+(?:setup|method|machine|results)\b|\bmethodology\b",
+    re.I,
+)
+_UNIT_NUM_RE = re.compile(r"\b\d[\d,.]*\s*(?:ms|s|sec|seconds?|minutes?|jobs?|jobs/s|req/s|mb|gb|%|percent)\b", re.I)
+
+
+def _page_test_evidence(page: PageRecord) -> float:
+    """How much a page reads like someone's own measurement, not a round-up."""
+    text = " ".join(b.text for b in page.blocks[:200])
+    hands = len(_FIRST_HAND_RE.findall(text))
+    words = min(6, len(_MEASURED_RE.findall(text)))
+    nums = min(12, len(_UNIT_NUM_RE.findall(text)))
+    if not hands and (_LISTICLE_RE.search(page.title) or _LISTICLE_RE.search(text[:600])):
+        return 0.35
+    return 0.6 + min(3.4, 0.6 * hands + 0.25 * words + 0.12 * nums)
+
+
+def _is_hub(page: PageRecord) -> bool:
+    """Home and index pages mention every topic but settle none."""
+    total = sum(len(b.text) for b in page.blocks) or 1
+    linked = sum(min(len(b.text), sum(len(l.name) for l in b.links)) for b in page.blocks)
+    return linked / total > 0.6
+
+
+_ROLE_FILLER = {"large", "small", "local", "official", "setting", "up", "open", "air", "new", "senior", "junior", "person", "team", "manager"}
+
+
+def _role_terms(role: str) -> dict[str, float]:
+    r_low = role.lower().strip()
+    words = tokenize(r_low)
+    terms: dict[str, float] = {}
+    for w in _ROLE_KEYWORDS.get(r_low, set()):
+        terms[stem(w)] = 1.0
+    for w in words:
+        for syn in _CUSTOM_ROLE_SYNONYMS.get(w, set()):
+            terms.setdefault(stem(syn), 0.6)
+    for w in words:
+        terms[stem(w)] = 0.4 if w in _ROLE_FILLER else 2.0
+    return terms
+
+
+def role_affinity(role: str | None, pages: list[PageRecord]) -> dict[str, float]:
+    """Compare whole pages by how much they speak to a role (0..1 per URL).
+
+    Terms found on every candidate page say nothing about which one suits the
+    role, so they are down-weighted by how many candidates share them.
+    """
+    if not role or role == "anonymous" or len(pages) < 2:
+        return {}
+    terms = _role_terms(role)
+    counts: dict[str, Counter[str]] = {}
+    for p in pages:
+        c = Counter(stem(t) for b in p.blocks[:400] for t in tokenize(b.text))
+        for t in tokenize(f"{p.title} {_url_words(p.url)}"):
+            c[stem(t)] += 4
+        counts[p.url] = c
+    n = len(pages)
+    hubs = {p.url: _is_hub(p) for p in pages}
+    raw: dict[str, float] = {}
+    for url, c in counts.items():
+        size = sum(c.values()) or 1
+        total = 0.0
+        for t, w in terms.items():
+            if c.get(t):
+                df = sum(1 for o in counts.values() if o.get(t))
+                density = c[t] / (size + 150)
+                total += w * math.log(1 + (n + 0.5) / df) * density / (density + 0.004)
+        raw[url] = total * (0.2 if hubs.get(url) else 1.0)
+    best = max(raw.values(), default=0.0)
+    return {u: v / best for u, v in raw.items()} if best > 0 else {}
+
+
+def _url_words(url: str) -> str:
+    return re.sub(r"[/_.-]+", " ", urlparse(url).path)
+
+
+def _title_fit(page: PageRecord, q_set: set[str]) -> float:
+    """Boost a page whose whole title is contained in the question."""
+    title = re.sub(r"\s*[-|–]\s*Wikipedia.*$", "", page.title or "")
+    t = {stem(x) for x in tokenize(title)}
+    if not t or not page.title:
+        return 1.0
+    share = len(t & q_set) / len(t)
+    if share >= 0.99 and len(t) >= 2:
+        return 1.5 + 0.35 * min(len(t), 6)
+    return 1.0 + 0.4 * share
+
+
 def _date_ordinal(d: str | None) -> int | None:
     if not d or len(d) < 10:
         return None
@@ -265,7 +375,11 @@ def score_blocks(
     role: str | None = None,
 ) -> list[tuple[Block, PageRecord, float]]:
     """Score every block with BM25Okapi, boosting authoritative/fresh/role-relevant pages."""
-    q_tokens = [stem(t) for t in tokenize(query)]
+    plan = plan_query(query)
+    q_tokens = [stem(t) for t in tokenize(plan.core)]
+    neg_stems = {stem(t) for t in tokenize(plan.negated)} - set(q_tokens)
+    affinity = role_affinity(role, pages)
+    page_mult: dict[int, float] = {}
     # A question about 1992 or FY2018 must not favour whatever was written last.
     historical = bool(re.search(r"\b(?:1[6-9]|20)\d{2}\b", query)) and not _RECENCY_RE.search(query)
     if not q_tokens or not pages:
@@ -344,6 +458,30 @@ def score_blocks(
 
         # Authority & structure adjustments
         mult = 1.0
+        if id(page) not in page_mult:
+            pm = _title_fit(page, unique_q) if len(pages) > 1 and "wikipedia.org" in page.url else 1.0
+            if page.url in affinity:
+                pm *= 0.15 + 3.0 * affinity[page.url] ** 2
+            if plan.wants_test and len(pages) > 1:
+                pm *= _page_test_evidence(page)
+            if plan.statement:
+                name = f"{page.title} {' '.join(page.blocks[0].table_headers) if page.blocks else ''}".lower()
+                if any(w in name for w in ("balance sheet", "financial position", "financial condition")) and (
+                    "balance" in plan.statement or "position" in plan.statement
+                ) and "parenthetical" not in name:
+                    pm *= 3.0
+            page_mult[id(page)] = pm
+        mult *= page_mult[id(page)]
+        if plan.wants_table:
+            mult *= 1.8 if block.block_type == "table_row" else 0.6
+        if neg_stems and block.heading_path:
+            head = {stem(t) for t in tokenize(" ".join(block.heading_path[1:]) + " " + block.caption)}
+            if len(head & neg_stems) >= min(2, len(neg_stems)):
+                mult *= 0.4
+        if plan.is_claim and block.heading_path:
+            part = block.heading_path[0].lower()
+            if "dissent" in part or "concur" in part or "head matter" in part:
+                mult *= 0.25
         if len(unique_q) > 1:
             coverage = matched_q / len(unique_q)
             if role and role != "anonymous":
@@ -422,7 +560,9 @@ def score_blocks(
             # For role-targeted queries, boost blocks matching the role strongly even if they only hit
             # the entity terms ("cloudflare workers") rather than every intent term ("paid plan"),
             # and keep table_row numeric boosts from overpowering non-table role docs (e.g. security model).
-            if role_mult > 1.25:
+            if affinity:
+                role_mult = max(0.8, min(1.3, role_mult))
+            elif role_mult > 1.25:
                 role_hits = len(set(toks) & r_kws) + len(set(ctx_toks) & r_kws)
                 mult *= 1.0 + min(4.0, role_hits * 0.55)
             elif block.block_type == "table_row" and role_mult < 1.0:
@@ -430,7 +570,13 @@ def score_blocks(
         mult *= role_mult
         mult *= _keyword_stuffing_penalty(toks)
 
-        scored.append((block, page, bm25 * mult))
+        score = bm25 * mult
+        if affinity:
+            # For a role, which page suits the reader matters more than which one
+            # repeats the topic words most exactly, so flatten the word score.
+            pm = page_mult[id(page)]
+            score = (score / pm) ** 0.4 * pm
+        scored.append((block, page, score))
 
     scored.sort(key=lambda item: item[2], reverse=True)
     return scored

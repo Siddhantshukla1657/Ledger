@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import date
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
@@ -13,6 +14,7 @@ from lxml import etree, html as lxml_html
 from .fetch import Fetcher
 from .fresh import extract_all_dates
 from .guard import Deadline
+from .query import plan_query
 
 _CITE_RE = re.compile(
     r"\b(\d{1,4})\s+(F\.?\s*(?:4th|3d|2d)|F\.|U\.S\.|S\.?\s*Ct\.)\s+(\d{1,4})\b",
@@ -59,19 +61,32 @@ _QUESTION_WORDS = {
     "find", "list", "tell", "me", "please", "both", "each", "s", "there", "back", "claim", "support", "supports",
     "after", "before", "during", "than", "then", "into", "about", "exact", "exactly", "according", "source",
 }
-# Primary release pages for common projects; anything else is resolved
-# through the endoflife.date product index.
+# Official page announcing the first stable release of a series. {v} is the
+# series ("5.2"), {u}/{d}/{n} the same with "_", "-" or no separator.
 _RELEASE_PAGES: dict[str, str] = {
-    "python": "https://devguide.python.org/versions/",
-    "django": "https://www.djangoproject.com/download/",
-    "go": "https://go.dev/doc/devel/release",
-    "ruby": "https://www.ruby-lang.org/en/downloads/releases/",
-    "sqlite": "https://www.sqlite.org/changes.html",
-    "nodejs": "https://nodejs.org/en/about/previous-releases",
-    "postgresql": "https://www.postgresql.org/support/versioning/",
-    "kubernetes": "https://kubernetes.io/releases/",
+    "python": "https://www.python.org/downloads/release/python-{n}0/",
+    "django": "https://docs.djangoproject.com/en/{v}/releases/{v}/",
+    "go": "https://go.dev/blog/go{v}",
+    "ruby": "https://www.ruby-lang.org/en/news/{Y}/{M}/{D}/ruby-{d}-0-released/",
+    "sqlite": "https://sqlite.org/releaselog/{u}_0.html",
+    "nodejs": "https://nodejs.org/en/blog/release/v{v}.0.0",
+    "postgresql": "https://www.postgresql.org/docs/release/{v}.0/",
+    "kubernetes": "https://kubernetes.io/blog/{Y}/{M}/{D}/kubernetes-v{d}-release/",
+    "rust": "https://blog.rust-lang.org/{Y}/{M}/{D}/Rust-{v}.0/",
 }
-_RELEASE_ALIASES = {"golang": "go", "node": "nodejs", "node.js": "nodejs", "postgres": "postgresql", "k8s": "kubernetes"}
+_RELEASE_ALIASES = {
+    "golang": "go", "node": "nodejs", "node.js": "nodejs", "postgres": "postgresql", "k8s": "kubernetes", "sqlite3": "sqlite",
+}
+_COUNT_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_FILLER_WORDS = {
+    "overall", "final", "full", "official", "exact", "exactly", "located", "entirely", "wholly", "situated", "original",
+    "absolute", "listed", "number", "amount", "use", "country", "line", "row", "column", "face", "person", "named", "year", "years",
+    "give", "difference", "calendar", "old",
+}
+_SUPERLATIVE_RE = re.compile(
+    r"\b((?:longest|largest|tallest|highest|oldest|deepest|smallest|biggest|widest)\s+[a-z]+(?:\s+[a-z]+){0,4}?\s+(?:in|within|of|on)\s+(?:the\s+)?"
+    r"[A-Z][\w'’]*(?:\s+[A-Z][\w'’]*)*)"
+)
 _CASE_NAME_RE = re.compile(
     r"((?:[A-Z][\w.'’&-]*\s+(?:(?:of|the|for|and|&)\s+)*)+)v(?:s)?\.?\s+"
     r"([A-Z][\w.'’&-]*(?:\s+(?:(?:of|the|for|and|&)\s+)*[A-Z][\w.'’&-]*)*)"
@@ -152,6 +167,8 @@ class WebDiscoverer:
         self.fetcher = fetcher
         self._query_cache: dict[str, list[str]] = {}
         self._tickers_cache: list[tuple[str, str, str]] | None = None
+        self._keep_order: set[str] = set()
+        self._anchors: dict[str, list[str]] = {}
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._ddg_lock = asyncio.Lock()
 
@@ -163,38 +180,34 @@ class WebDiscoverer:
         if cache_key in self._query_cache:
             return list(self._query_cache[cache_key])
 
-        # 1. Primary repositories that hold the authoritative document.
+        # 1. Repositories that hold the authoritative document itself.
         primary: list[Any] = []
-        exclusive = False
+        ordered = False
         if _CITE_RE.search(q_clean):
             primary.append(self._discover_caselaw(q_clean, deadline))
-        if _ACL_QUERY_RE.search(q_clean):
+            ordered = True
+        elif _ACL_QUERY_RE.search(q_clean):
             primary.append(self._discover_acl(q_clean, deadline))
-            exclusive = True
+            ordered = True
         elif _SEC_QUERY_RE.search(q_clean):
             primary.append(self._discover_sec_edgar(q_clean, deadline))
-            exclusive = True
-        if _RELEASE_QUERY_RE.search(q_clean) and not exclusive:
+        elif _RELEASE_QUERY_RE.search(q_clean):
             primary.append(self._discover_releases(q_clean, deadline))
+            ordered = True
         budget = min(9.0, deadline.remaining() * 0.55)
-        started = deadline.remaining()
-        general: list[list[str]] = []
-        if exclusive:
+        if primary:
             found = await self._gather(primary, budget)
-            if any(found):
-                urls = interleave(found)
+            urls = interleave(found)
+            if urls:
+                if ordered:
+                    self._keep_order.add(cache_key)
                 self._query_cache[cache_key] = list(urls)
                 return urls
-            # 2. A repository miss must not end the search with zero results.
-            budget = max(1.5, budget - (started - deadline.remaining()))
-            general = await self._gather(self._general(q_clean, deadline), budget)
-            urls = interleave(general)
-        else:
-            found = await self._gather(primary + self._general(q_clean, deadline), budget)
-            n = len(primary)
-            urls = interleave(found[:n])
-            urls += [u for u in interleave(found[n:]) if u not in urls]
-
+            budget = min(budget, max(1.5, deadline.remaining() * 0.4))
+        # 2. A repository miss must not end the search with zero results.
+        merged = interleave(await self._gather(self._general(q_clean, deadline), budget))
+        named = self.anchors(q_clean)
+        urls = named + [u for u in merged if u not in named]
         if urls:
             self._query_cache[cache_key] = list(urls)
         return urls
@@ -222,6 +235,14 @@ class WebDiscoverer:
             out.append([u for u in res if u] if isinstance(res, list) else [])
         return out
 
+    def keeps_order(self, query: str) -> bool:
+        """True when discovery returned the official documents already in answer order."""
+        return " ".join((query or "").split()).lower() in self._keep_order
+
+    def anchors(self, query: str) -> list[str]:
+        """Pages named in the question itself."""
+        return self._anchors.get(" ".join((query or "").split()).lower(), [])
+
     async def _discover_caselaw(self, query: str, deadline: Deadline) -> list[str]:
         m = _CITE_RE.search(query)
         if not m or deadline.remaining() < 1.5:
@@ -247,9 +268,14 @@ class WebDiscoverer:
                 pass
         if not out:
             out.append(f"https://static.case.law/{rep}/{vol}/cases/{int(page):04d}-01.json")
-        out = out[:2]
+        out = out[:1]
         if rep == "us":
-            out.append(f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}")
+            # Supreme Court opinions: the usual public texts first, the reporter scan as backup.
+            out = [
+                f"https://supreme.justia.com/cases/federal/us/{vol}/{page}/",
+                f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}",
+                *out,
+            ]
         return out
 
     async def _discover_releases(self, query: str, deadline: Deadline) -> list[str]:
@@ -279,12 +305,45 @@ class WebDiscoverer:
                 if any(f" {n} " in text for n in names)
             ]
             slugs = [slug for _, slug in sorted(hits, reverse=True)[:1]]
+        if not slugs:
+            return []
+        slug = slugs[0]
+        plan = plan_query(query)
+        cutoff = (plan.as_of or date.today()).isoformat()
+        m = re.search(r"\b(one|two|three|four|five|\d)\s+(?:newest|latest|most\s+recent|last)\b", query, re.I)
+        count = _COUNT_WORDS.get(m.group(1).lower(), 0) or int(m.group(1)) if m else 2
+        major = re.search(r"\b(\d+)\.x\b", query)
+        series = await self._release_series(slug, deadline)
+        picked = [
+            (rel, name) for rel, name, lts in series
+            if rel and rel <= cutoff
+            and (lts or not re.search(r"\bLTS\b", query))
+            and (not major or name.startswith(major.group(1) + "."))
+        ]
+        picked.sort(reverse=True)
+        template = _RELEASE_PAGES.get(slug)
+        if not picked or not template:
+            return [f"https://endoflife.date/{slug}"]
         out: list[str] = []
-        for slug in slugs[:2]:
-            if slug in _RELEASE_PAGES:
-                out.append(_RELEASE_PAGES[slug])
-            out.append(f"https://endoflife.date/{slug}")
+        for rel, name in picked[: max(1, min(count, 5))]:
+            out.append(
+                template.format(
+                    v=name, u=name.replace(".", "_"), d=name.replace(".", "-"), n=name.replace(".", ""),
+                    Y=rel[:4], M=rel[5:7], D=rel[8:10],
+                )
+            )
         return out
+
+    async def _release_series(self, slug: str, deadline: Deadline) -> list[tuple[str, str, bool]]:
+        """(first release date, series, is LTS) for every series of a product."""
+        if slug == "sqlite":
+            # endoflife.date tracks SQLite only as "3"; its own change log lists every x.y.0.
+            res = await self.fetcher.get("https://sqlite.org/changes.html", deadline=deadline, allow_js=False)
+            text = re.sub(r"<[^>]+>", " ", res.body or "")
+            return [(d, v, False) for d, v in re.findall(r"(\d{4}-\d{2}-\d{2})\s*\(\s*(\d+\.\d+)\.0\s*\)", text)]
+        data = await self._json(f"https://endoflife.date/api/v1/products/{slug}/", deadline)
+        items = ((data or {}).get("result") or {}).get("releases") or []
+        return [(str(i.get("releaseDate") or ""), str(i.get("name") or ""), bool(i.get("isLts"))) for i in items]
 
     async def _lookup_ciks(self, query: str, deadline: Deadline) -> list[str]:
         """Resolve company names or tickers mentioned in the query to SEC CIKs."""
@@ -513,7 +572,6 @@ class WebDiscoverer:
                 pass
         if not years:
             # Probe recent ACL years directly if the venue index is slow
-            from datetime import date
             yr = date.today().year
             years = [str(yr), str(yr - 1)]
         years.sort(reverse=True)
@@ -522,33 +580,86 @@ class WebDiscoverer:
     async def _discover_wikipedia(self, query: str, deadline: Deadline) -> list[str]:
         if deadline.remaining() < 1.2:
             return []
-        # Wikipedia search requires every word to match, so sending the whole
-        # question usually returns nothing. Ask several shorter questions instead.
-        words = content_words(query)
+        # Wikipedia search requires every word to match and favours recent pages
+        # ("2018 FIFA World Cup final standings" returns the 2026 article), so
+        # look for pages *named* in the question before searching for topics.
+        core = plan_query(query).core
+        words = [w for w in content_words(core) if w.lower() not in _FILLER_WORDS]
+        if not words:
+            words = content_words(core)
         if not words:
             return []
-        entities = query_entities(query)
-        years = _YEAR_RE.findall(query)
-        searches: list[str] = [" ".join(words[:7])]
-        for ent in entities:
-            searches.append(ent)
-        if entities and years and years[0] not in entities[0]:
-            searches.insert(1, f"{entities[0]} {years[0]}")
+        searches: list[str] = []
+        sup = _SUPERLATIVE_RE.search(core)
+        if sup:
+            kept = [w for w in sup.group(1).split() if w.lower() not in _FILLER_WORDS]
+            searches.append('"' + " ".join(kept) + '"')
+        clauses = [
+            [w for w in content_words(c) if w.lower() not in _FILLER_WORDS]
+            for c in re.split(r"[?.;,]\s|\b(?:when|whom|who|which|what|how|was|were|is|are|did|does|and)\b", core, flags=re.I)
+        ]
+        searches += [" ".join(c[:7]) for c in clauses if len(c) >= 2]
+        searches.append(" ".join(words[:7]))
         if len(words) > 4:
             searches.append(" OR ".join(words[:8]))
         searches = list(dict.fromkeys(searches))[:6]
-        results = await asyncio.gather(*(self._wiki_search(q, deadline) for q in searches), return_exceptions=True)
-        lists = [r for r in results if isinstance(r, list)]
-        name = case_name(query)
-        if name:
-            lists.insert(0, [wiki_url(name)])
-        return interleave(lists)[:8]
+        named, *results = await asyncio.gather(
+            self._wiki_titles(core, deadline),
+            *(self._wiki_search(q, deadline) for q in searches),
+            return_exceptions=True,
+        )
+        named = named if isinstance(named, list) else []
+        self._anchors[" ".join(query.split()).lower()] = named
+        found = interleave([r for r in results if isinstance(r, list)])
+        return (named + [u for u in found if u not in named])[:9]
+
+    async def _wiki_titles(self, core: str, deadline: Deadline) -> list[str]:
+        """Existing articles whose exact title appears in the question."""
+        names: list[str] = []
+        case = case_name(core)
+        if case:
+            names.append(case)
+        text = re.sub(r"['’]s\b", " ,", core)
+        for chunk in re.split(r"[,;:?!()\"“”]|\.\s", text):
+            toks = [t for t in chunk.split() if t.lower() not in {"overall", "final", "full", "official", "original"}]
+            for n in range(min(6, len(toks)), 0, -1):
+                for i in range(len(toks) - n + 1):
+                    gram = toks[i : i + n]
+                    proper = [t for t in gram if t[:1].isupper() or re.fullmatch(r"\d{4}", t)]
+                    if not proper or gram[0].lower() in _QUESTION_WORDS or gram[-1].lower() in _QUESTION_WORDS:
+                        continue
+                    if n == 1 and (len(gram[0]) < 4 or not gram[0][0].isupper() or gram[0] in _SENTENCE_STARTERS):
+                        continue
+                    if gram[0].lower() in _FILLER_WORDS:
+                        continue
+                    names.append(" ".join(gram).strip(".'’"))
+        names = sorted(dict.fromkeys(names), key=lambda x: -len(x.split()))[:50]
+        if not names:
+            return []
+        params = urlencode({"action": "query", "titles": "|".join(names), "redirects": 1, "format": "json", "formatversion": 2})
+        data = await self._json(f"https://en.wikipedia.org/w/api.php?{params}", deadline)
+        q = (data or {}).get("query") or {}
+        exists = {p["title"] for p in q.get("pages") or [] if not p.get("missing") and not p.get("invalid") and p.get("title")}
+        renamed = {r["from"]: r["to"] for key in ("normalized", "redirects") for r in q.get(key) or []}
+        out: list[str] = []
+        covered: list[str] = []
+        for name in names:
+            title = renamed.get(name, name)
+            title = renamed.get(title, title)
+            # Skip "World Cup" once "2018 FIFA World Cup" is known to exist.
+            if title not in exists or any(f" {name.lower()} " in f" {c} " for c in covered):
+                continue
+            covered.append(name.lower())
+            u = wiki_url(title)
+            if u not in out:
+                out.append(u)
+        return out[:4]
 
     async def _wiki_search(self, terms: str, deadline: Deadline) -> list[str]:
         params = urlencode({"action": "query", "list": "search", "srsearch": terms, "srlimit": 3, "format": "json"})
         data = await self._json(f"https://en.wikipedia.org/w/api.php?{params}", deadline)
         hits = ((data or {}).get("query") or {}).get("search") or []
-        return [wiki_url(str(h["title"])) for h in hits if h.get("title")]
+        return [wiki_url(str(h["title"])) for h in hits if h.get("title") and "(disambiguation)" not in h["title"]]
 
     async def _discover_ddg(self, query: str, deadline: Deadline) -> list[str]:
         if deadline.remaining() < 1.5:

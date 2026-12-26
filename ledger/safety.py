@@ -319,7 +319,7 @@ def _hidden_reason(
     classes = set((el.get("class") or "").split())
     if classes & hidden_classes:
         return "Hidden text removed (stylesheet rule)."
-    if classes & {"sr-only", "visually-hidden", "d-none"}:
+    if classes & {"sr-only", "visually-hidden", "d-none", "sortkey"}:
         return "Screen-reader/hidden utility text removed."
     return None
 

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import ipaddress
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -184,6 +185,18 @@ class Fetcher:
         self._render_sem = asyncio.Semaphore(2)
         self._pw_lock = asyncio.Lock()
         self._pw_available: bool | None = None
+        self._next_slot: dict[str, float] = {}
+
+    async def _pace(self, url: str) -> None:
+        """SEC allows 10 requests/s in total and blocks bursts, so space them out."""
+        host = (urlparse(url).hostname or "").lower()
+        if not host.endswith("sec.gov"):
+            return
+        now = time.monotonic()
+        slot = max(now, self._next_slot.get("sec", 0.0))
+        self._next_slot["sec"] = slot + 0.12
+        if slot > now:
+            await asyncio.sleep(slot - now)
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -327,6 +340,7 @@ class Fetcher:
         raw_body = ""
         content_type = ""
         status_code = 0
+        retried = False
 
         for _ in range(self.settings.max_redirects + 1):
             if deadline and deadline.expired():
@@ -352,6 +366,7 @@ class Fetcher:
             if deadline:
                 timeout_s = min(timeout_s, max(0.25, deadline.remaining() - 0.1))
 
+            await self._pace(current_url)
             try:
                 async with client.stream(
                     "GET", current_url, headers=headers, timeout=timeout_s
@@ -364,6 +379,10 @@ class Fetcher:
                         current_url = urljoin(current_url, location)
                         continue
                     content_type = resp.headers.get("content-type", "")
+                    if status_code in (429, 503) and not retried and (deadline is None or deadline.remaining() > 4):
+                        retried = True
+                        await asyncio.sleep(0.8)
+                        continue
                     if status_code >= 400:
                         return FetchResult(
                             url,

@@ -50,8 +50,23 @@ _NOTICE_CLAIM_RE = re.compile(
 _JSONLD_DATE_RE = re.compile(r'"date(?:Modified|Published)"\s*:\s*"([^"]+)"', re.IGNORECASE)
 
 
+_FOOTNOTE_RE = re.compile(r"\s*\[(?:[a-z]{1,2}|\d{1,3}|note\s\d+)\]")
+
+
+def _cell_text(cell: lxml_html.HtmlElement, header: bool) -> str:
+    """Cell text without footnote marks; short column codes get their meaning."""
+    text = _FOOTNOTE_RE.sub("", normalize_text(cell.text_content())).strip()
+    if header and len(text) <= 6:
+        for node in cell.iter("abbr", "span", "th"):
+            meaning = normalize_text(node.get("title") or "")
+            if meaning and meaning.lower() != text.lower() and len(meaning) <= 40:
+                return f"{text} ({meaning})" if text else meaning
+    return text
+
+
 def normalize_text(text: str) -> str:
     cleaned, _ = strip_invisible_unicode(text or "")
+    cleaned = cleaned.replace("¶", "").replace("[edit]", "")
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
@@ -171,6 +186,8 @@ def _is_header_continuation(row: list[str], prev: list[str]) -> bool:
         return False
     if not row[0]:
         return True
+    if re.match(r"^\(|.*\b(?:millions?|thousands?|billions?|except)\b", row[0], re.I) and any(_YEAR_CELL_RE.match(v) for v in rest):
+        return True
     # A labelled row of bare periods ("Years ended | 2023 | 2022") is only a
     # header if the line above did not already name the periods.
     return (
@@ -215,7 +232,7 @@ def _extract_table_grid(
 
         for cell in cells:
             fill_pending()
-            val = normalize_text(cell.text_content())
+            val = _cell_text(cell, is_hdr)
             try:
                 colspan = max(1, min(12, int(cell.get("colspan") or 1)))
             except ValueError:
@@ -310,7 +327,7 @@ def _extract_table_grid(
             hdr_rows.append(grid[data_start])
             data_start += 1
         # A single full-width title ("Simon Fraser") names the table, not its columns.
-        titles = [hr for hr in hdr_rows if max_cols > 1 and len({v for v in hr if v}) == 1 and sum(1 for v in hr if v) > 1]
+        titles = [hr for hr in hdr_rows if max_cols > 1 and hr[0] and len({v for v in hr if v}) == 1 and sum(1 for v in hr if v) > 1]
         hdr_rows = [hr for hr in hdr_rows if hr not in titles]
         for c in range(max_cols):
             parts: list[str] = []
@@ -421,6 +438,8 @@ def extract_page(
         table_id: int = -1,
         cells: list[str] | None = None,
         caption: str = "",
+        col_headers: list[str] | None = None,
+        unit_note: str = "",
     ) -> None:
         nonlocal pos
         norm = normalize_text(text)
@@ -487,6 +506,8 @@ def extract_page(
                 table_id=table_id,
                 cells=cells or [],
                 caption=caption,
+                col_headers=col_headers or [],
+                unit_note=unit_note,
                 is_ugc=is_ugc,
                 unverified_notice=fake_notice,
             )
@@ -579,10 +600,16 @@ def extract_page(
                 cap_nodes = child.xpath("./caption")
                 caption = normalize_text(cap_nodes[0].text_content())[:200] if cap_nodes else ""
                 shown_headers = [h for h in headers if h]
+                note = ""
+                for prev_b in reversed(blocks[-4:]):
+                    if len(prev_b.text) <= 160 and re.search(r"\bin\s+(?:millions|thousands|billions)\b", prev_b.text, re.I):
+                        note = prev_b.text
+                        break
                 for row_text, tr_el, row_cells in row_items:
                     add_block(
                         "table_row", row_text, tr_el, table_headers=shown_headers,
                         table_id=table_seq, cells=row_cells, caption=caption,
+                        col_headers=headers, unit_note=note,
                     )
                 table_seq += 1
                 if inferred_title:
@@ -636,6 +663,15 @@ def extract_page(
         body_text = normalize_text(root.text_content())
         if body_text:
             add_block("paragraph", body_text, root)
+
+    if not title:
+        # Some official pages (SEC statement pages) ship without a <title>.
+        first = next((b for b in blocks if b.block_type == "heading" or b.table_headers), None)
+        if first is not None:
+            title = first.text if first.block_type == "heading" else first.table_headers[0]
+            title = title[:160]
+            for b in blocks:
+                b.title = title
 
     # Backfill page-level date if discovered inside blocks (e.g. a changelog line)
     if not page_date:
