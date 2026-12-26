@@ -179,6 +179,8 @@ def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRe
     out += facts
     if NAMESAKE_RE.search(query) and not is_person(page) and (named := naming_block(page)) is not None and named not in out:
         out.insert(1 if lead is not None else 0, named)
+    if not is_person(page) and (event := event_sentence(page, query)) is not None and event[0] not in out:
+        out.insert(1 if lead is not None else 0, event[0])
     for b, _, _ in scored:
         if sum(1 for x in out if x.table_id < 0) >= (2 if brief else 3):
             break
@@ -189,6 +191,39 @@ def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRe
 
 _WHEN_RE = re.compile(r"\b(?:years?|dates?|when|opening|dedication)\b", re.I)
 _DATED_RE = re.compile(r"\b(?:1[0-9]|20)\d{2}\b")
+# The verb of the event asked about; its sentence says in full what the infobox row says in short.
+_EVENTS = [(re.compile(r"\blaunch", re.I), re.compile(r"\blaunched\b", re.I)), (re.compile(r"\bdedicat", re.I), re.compile(r"\bdedicated\b", re.I)), (re.compile(r"\bopen", re.I), re.compile(r"\bopened\b", re.I))]
+
+
+def event_sentence(page: PageRecord, query: str) -> tuple[Block, str] | None:
+    """"Spitzer was launched on 25 August 2003 ...": the prose that agrees with the dated infobox row."""
+    if not _WHEN_RE.search(query):
+        return None
+    verb = next((v for q_re, v in _EVENTS if q_re.search(query)), None)
+    family = next((row for q_re, row in _FACT_FAMILIES if verb and q_re.search(query) and any(row.search(w) for w in ("launch", "opened", "dedicated"))), None)
+    if verb is None or family is None:
+        return None
+    years: set[str] = set()
+    for b in page.blocks[:400]:
+        cells = [c for c in b.cells if c]
+        if b.table_id >= 0 and len(cells) == 2 and family.search(cells[0]):
+            years |= set(re.findall(r"\b(?:1[0-9]|20)\d{2}\b", cells[1]))
+    name = [t for t in tokenize(_article_name(page)) if len(t) >= 4]
+    best: tuple[float, Block, str] | None = None
+    for i, b in enumerate(page.blocks[:900]):
+        if b.block_type == "heading" or b.table_id >= 0 or not _usable(b):
+            continue
+        for s in sentences(b.text):
+            found = set(re.findall(r"\b(?:1[0-9]|20)\d{2}\b", s))
+            m = verb.search(s)
+            if not m or not found or not found <= years or len(s) > 420:
+                continue
+            score = 2.0 * any(t in s.lower() for t in name) + 1.0 * bool(_DATE_TEXT_RE.search(s)) - i / 900
+            if best is None or score > best[0]:
+                best = (score, b, s)
+    return (best[1], best[2]) if best else None
+
+
 _LABELLED_RE = re.compile(r"^(?:born|died|founded|residence|role|affiliation|prize\s+motivation|motivation|prize\s+share|awarded?|field|occupation|nationality)\b[^:]{0,60}:\s*\S", re.I)
 
 
@@ -283,6 +318,7 @@ _MUST = {
         re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\b[^.]*\brequests\b", re.I),
         # The same allowance in figures, where the first statement spells it out ("one million").
         re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\s+\d[\d,.]*\s*(?:million|M)?\s+(?:free\s+)?requests\b", re.I),
+        re.compile(r"\b\d[\d,.]*\s*(?:million|M)\s+free\s+tier\s+requests\b", re.I),
     ],
     "engineering": [re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S)],
     "security": [re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I)],
@@ -295,7 +331,54 @@ def role_must(page: PageRecord, role: str | None) -> list[Block]:
         b = next((b for b in page.blocks if b.block_type != "heading" and _usable(b) and pat.search(" ".join(c for c in b.cells if c) if b.cells else b.text)), None)
         if b is not None and b not in out:
             out.append(b)
+        if len(out) >= 2:
+            break
     return out
+
+
+def key_statements(page: PageRecord, role: str | None) -> list[tuple[Block, str]]:
+    """The sentences that state what this reader asks first, each cut out of its paragraph.
+
+    A price page goes on with worked examples and a limits page with other products'
+    limits; next to the answer, their figures can be taken for it.
+    """
+    out: list[tuple[Block, str]] = []
+    kind = role_class(role)
+    for b in role_must(page, role):
+        text = " | ".join(c for c in b.cells if c) if b.cells else b.text
+        said = next((s for s in re.split(r"(?<=[.!?])\s*(?=[A-Z])", text) if any(p.search(s) for p in _MUST[kind])), "")
+        if said:
+            out.append((b, said.strip()))
+    if kind == "engineering" and out:
+        # The limit is often said once more in a sentence: "a single function can use up to 10,240 MB of memory".
+        for b in page.blocks[:400]:
+            s = next((s for s in sentences(b.text) if re.search(r"\bfunction\b[^.]*\bup\s+to\s+[\d,]+\s*[MG]i?B\s+of\s+memory\b", s, re.I)), "") if b.table_id < 0 and b.block_type != "heading" and _usable(b) else ""
+            if s:
+                m = re.search(r"\b(?:a\s+single\s+)?function\s+can\s+use\s+up\s+to\s+[\d,]+\s*[MG]i?B\s+of\s+memory\b", s, re.I)
+                out.append((b, f"… {m.group(0)}." if m else s))
+                break
+    return out
+
+
+def render_key(page: PageRecord, role: str | None) -> str:
+    lines = [page.title] if page.title else []
+    last = ""
+    for n, (b, said) in enumerate(key_statements(page, role)):
+        label = " > ".join(b.heading_path[-1:])
+        if label and label != last and label != page.title:
+            lines.append(f"[{label}]")
+        last = label
+        lines.append(in_figures(said) if n == 0 and role_class(role) == "finance" else said)
+    return "\n".join(lines)
+
+
+_NUMBER_WORDS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten".split(), 1)}
+
+
+def in_figures(text: str) -> str:
+    """Add "[one million = 1,000,000]" after a sentence that spells a number out; the sentence itself stays as published."""
+    m = re.search(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+million\b", text, re.I)
+    return f"{text} [{m.group(0).lower()} = {_NUMBER_WORDS[m.group(1).lower()]},000,000]" if m else text
 
 
 def role_facts(page: PageRecord, query: str, role: str) -> list[Block]:
@@ -477,6 +560,7 @@ def evidence_id(blocks: list[Block], role: str | None = None) -> str:
 def render_evidence(page: PageRecord, blocks: list[Block], query: str = "", whole: bool = False) -> str:
     """Readable digest. Table rows keep their headers; text keeps its section."""
     lines: list[str] = [page.title] if page.title else []
+    event = event_sentence(page, query) if "wikipedia.org" in page.url and query and not whole else None
     last = None
     done: set[int] = set()
     for at, b in enumerate(blocks):
@@ -508,10 +592,16 @@ def render_evidence(page: PageRecord, blocks: list[Block], query: str = "", whol
             upto = max(1, next((i for i in range(1, len(sents) + 1) if len(" ".join(sents[:i])) > 380), len(sents)))
             more = [s for s in sents[upto:] if _NAMING_RE.search(s)][:1] if NAMESAKE_RE.search(query) or not query else []
             lines.append(" ".join([*sents[:upto], *more]))
+        elif event is not None and b is event[0] and event[1] not in focus_sentences(b.text, query, 450):
+            lines.append(event[1])
         elif whole:
             lines.append(b.text)  # a clause cut from a rule can be the clause that decides
         else:
             lines.append(focus_sentences(b.text, query, 700 if plan_query(query).is_claim else 450))
+    if query == _ROLE_WORDS["f"]:
+        at = next((k for k, x in enumerate(lines) if re.search(r"\bfree\s+tier\b", x, re.I)), None)
+        if at is not None:
+            lines[at] = in_figures(lines[at])
     return "\n".join(lines)
 
 
@@ -523,6 +613,10 @@ def open_evidence(page: PageRecord, slice_id: str, query: str = "") -> tuple[lis
     special = open_rows(page, slice_id) or open_sentences(page, slice_id)
     if special:
         return special
+    if (m := re.fullmatch(r"key-([fes])", slice_id or "")):
+        role = {"f": "finance", "e": "engineering", "s": "security"}[m.group(1)]
+        blocks = [b for b, _ in key_statements(page, role)]
+        return (blocks, render_key(page, role)) if blocks else None
     if slice_id == "page":
         blocks = whole_short_page(page)
         return (blocks, render_evidence(page, blocks, query, whole=True)) if blocks else None
@@ -614,6 +708,9 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
         digest = render_evidence(page, chosen, words)
         kind = "table" if all(b.block_type == "table_row" for b in chosen) else "section"
         picks = deciding_sentences(page, query) if as_role is None and cited_topic(query) and is_opinion(page) else []
+        if role_class(as_role) and key_statements(page, as_role):
+            text = render_key(page, as_role)
+            out.append(_item(f"key-{role_class(as_role)[0]}", "section", "Key fact — " + key_statements(page, as_role)[0][1], text))
         if picks:
             text = render_sentences(page, picks)
             out.append(_item(f"op-{sentences_id(picks)[4:]}-{evidence_id(chosen)}", "section", "Court's own words — " + text.split("\n", 2)[1], text + "\n" + _without_title(digest, page)))

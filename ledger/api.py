@@ -20,8 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
-from .evidence import _ROLE_WORDS, build_outline, focus_sentences, is_person, key_fact, open_evidence, role_must, title_date
-from .exact import cited_topic, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
+from .evidence import build_outline, event_sentence, in_figures, key_statements, is_person, key_fact, open_evidence, role_must, title_date
+from .exact import cited_topic, covers_year, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
 from .fresh import analyze_freshness, extract_date
@@ -763,6 +763,10 @@ class LedgerEngine:
                 subject = self.web_discoverer.subject(query)
                 if people or subject or BIO_RE.search(query):
                     ranked = _people_first(ranked, pages, people, query, subject, self.web_discoverer.anchors(query))[:4]
+                elif ranked and re.search(r"\blaunch", query, re.I) and "wikipedia.org" in ranked[0][1].url and event_sentence(ranked[0][1], query):
+                    # The craft's own article answers; pages on other craft only add other launch dates.
+                    craft = {stem(t) for t in tokenize(re.sub(r"\s+[-–]\s+Wikipedia.*$|\([^)]*\)", "", ranked[0][1].title))}
+                    ranked = [it for it in ranked if craft <= {stem(t) for t in tokenize(it[1].title)}]
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
         # When a question names a table row, keep only sources that show that row,
@@ -772,8 +776,17 @@ class LedgerEngine:
         if plan_query(query).wants_table and used_web_search:
             for p in pages:
                 hit = exact_rows(p, query)
-                if hit is not None:
+                if hit is not None and covers_year(p, hit, query):
                     exact[p.url] = hit
+            if not exact and not plan_query(query).statement and re.search(r"\b(?:1[89]|20)\d{2}\b", query) and deadline.remaining() > 5:
+                # One failed lookup must not leave the question to a table about other years.
+                for u in await self.web_discoverer.year_pages(query, deadline):
+                    page, _ = await self._fetch_and_index(u, role, index_role, deadline, account=acct)
+                    hit = exact_rows(page, query) if page is not None else None
+                    if hit is not None and covers_year(page, hit, query):
+                        pages.append(page)
+                        exact[page.url] = hit
+                        break
         if exact:
             filing_rows = dict(exact)
             if any(h.on_statement for h in exact.values()):
@@ -850,14 +863,16 @@ class LedgerEngine:
                     slim["why"] = _trim_why(render_sentences(page, picks).split("\n", 1)[1], 300)
             elif used_web_search and "wikipedia.org" in page.url and not re.search(r"\b(?:nobel|laureates?)\b", query, re.I) and (said := key_fact(page, query)):
                 slim["why"] = _trim_why(said, 300)
-            elif used_web_search and (must := role_must(page, role)):
-                slim["why"] = _trim_why(focus_sentences(must[0].text, _ROLE_WORDS[role_class(role)[0]], 280), 300)
+            elif used_web_search and (must := key_statements(page, role)):
+                slim["why"] = _trim_why(in_figures(must[0][1]) if role_class(role) == "finance" else must[0][1], 300)
             if results:
                 if used_web_search and not re.search(r"\b(?:nobel|laureates?|architects?|design\w*)\b", query, re.I):
                     self._also.add((normalize_url(page.url), " ".join(query.split())))
                 slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
             results.append(slim)
-        if used_web_search and self.web_discoverer.keeps_order(query, role):
+        if results and used_web_search and ranked and role_must(ranked[0][1], role):
+            results = results[:1]  # the product's own page states what this reader asks: one page is enough
+        elif used_web_search and self.web_discoverer.keeps_order(query, role):
             shown = {normalize_url(r["url"]) for r in results}
             for u in seeds:
                 if normalize_url(u) not in shown and normalize_url(u) not in failed_urls:

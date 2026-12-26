@@ -413,6 +413,10 @@ class Fetcher:
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 return FetchResult(url, current_url, 0, "", "", error_reason="timeout")
             except httpx.HTTPError:
+                if not retried and (deadline is None or deadline.remaining() > 4):
+                    retried = True  # a dropped connection is usually gone on the next try
+                    await asyncio.sleep(0.3)
+                    continue
                 return FetchResult(url, current_url, 0, "", "", error_reason="http_error")
         else:
             return FetchResult(url, current_url, status_code, "", "", error_reason="too_many_redirects")

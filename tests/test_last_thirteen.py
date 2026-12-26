@@ -266,3 +266,93 @@ def test_lambda_facts_come_first_for_each_reader():
         for x in facts:
             assert x in text[:1100], (role, text[:1300])
         assert facts[0 if role != "security" else 1] in f["why"], (role, f["why"])
+
+
+# ---- the last two
+
+def test_spitzer_launch_is_said_in_prose(monkeypatch):
+    spitzer = art("Spitzer Space Telescope", [("Mission type", "Infrared space telescope"), ("Launch mass", "950 kg"), ("Launch date", "25 August 2003, 05:35:39 UTC"), ("Launch site", "Cape Canaveral SLC-17B")],
+                  "The Spitzer Space Telescope, formerly the Space Infrared Telescope Facility (SIRTF), was an infrared space telescope that was active between 2003 and 2020.[5][9] Spitzer was the third space telescope dedicated to infrared astronomy, following IRAS (1983) and ISO (1995–1998).",
+                  "Most of the early concepts envisioned repeated flights aboard the NASA Space Shuttle. IRAS was launched in 1983 and carried a helium-cooled telescope for infrared astronomy.",
+                  "The contest led to the telescope being named in honor of astronomer Lyman Spitzer. The US$776 million Spitzer was launched on 25 August 2003 at 05:35:39 UTC from Cape Canaveral SLC-17B aboard a Delta II 7920H-9.5 rocket.[17] It was placed into a heliocentric orbit.", *FILL)
+    other = art("Space telescope", [], "A space telescope is a telescope in outer space. Suggested by Lyman Spitzer in 1946, the first operational space telescopes with a NASA mission history were launched in 1968 and 1971.", *FILL)
+    monkeypatch.setitem(WIKI, "Spitzer Space Telescope", spitzer)
+    monkeypatch.setitem(WIKI, "Space telescope", other)
+    c, _ = world()
+    results, opened = agent(c, "Spitzer Space Telescope NASA launch year mission history")
+    assert [r["url"].rsplit("/", 1)[-1] for r in results] == ["Spitzer_Space_Telescope"], results
+    assert "Spitzer was launched on 25 August 2003" in opened[0][1] and "Launch date | 25 August 2003" in opened[0][1], opened[0][1]
+    assert "1968" not in opened[0][1]
+
+
+def test_pricing_built_from_tab_panels_in_a_list():
+    pad = "".join(f"<p>Paragraph {i} on tiers of duration, requests per month and price, at ${i}.00 per million requests for functions.</p>" for i in range(60))
+    price = ("<title>AWS Lambda Pricing</title><body><h1>AWS Lambda pricing</h1><h2>Overview</h2><div>AWS Lambda is a serverless compute service that charges you only for what you use.</div>"
+             "<div role='tablist'><button role='tab'>Event Functions</button><button role='tab'>Web Functions</button></div><ul>"
+             "<li role='tabpanel'><div><h2>Lambda Event Functions Pricing</h2><div>Lambda Event Functions are priced based on the number of requests served and the duration your code runs. The free tier includes one million requests and 400,000 GB-seconds per month.</div>"
+             + pad + "<ul><li><h3>Example 1</h3>" + BR + "<p>" + "More about this example and how it was worked out for the month. " * 30 + "</p></li></ul></div></li>"
+             "<li role='tabpanel'><div><h2>Lambda Web Functions Pricing</h2><p>Requests: 5,000,000 × $0.30 per million = $1.50.</p>" + pad + "</div></li></ul></body>")
+    rest = "<title>Data encryption at rest for AWS Lambda - AWS Lambda</title><body><h1>Data encryption at rest for AWS Lambda</h1><p>You can optionally configure Lambda to use a customer managed key to encrypt your environment variables.</p></body>"
+    c, _ = app_with({"https://aws.amazon.com/lambda/pricing/": price, "https://docs.aws.amazon.com/lambda/latest/dg/security-encryption-at-rest.html": rest,
+                     "https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars-encryption.html": "<title>Securing Lambda environment variables - AWS Lambda</title><body><h1>Securing Lambda environment variables</h1><p>Security at rest is provided.</p></body>"})
+    f = post(c, "/find", query="AWS Lambda launch review", role="finance", freshness=None)["results"]
+    text = post(c, "/open", url=f[0]["url"], slice_id=post(c, "/inspect", url=f[0]["url"], query="AWS Lambda launch review")["outline"][0]["slice_id"])["content"]
+    head = text[:900]
+    assert "Lambda Event Functions Pricing]" in head and "free tier includes one million requests and" in head and "[one million = 1,000,000]" in head and "free tier provides 1 million requests per month" in head, head
+    assert "[one million = 1,000,000]" in f[0]["why"]
+    assert len(post(c, "/find", query="AWS Lambda launch review", role="security", freshness=None)["results"]) == 1
+
+
+def medals(title, japan, spain):
+    return wiki(title, "<h2>Medal table</h2>" + tbl(title, ["Rank", "NOC", "Gold", "Silver", "Bronze", "Total"], [(5, "Japan", 16, *japan, 37), (20, "Spain", 3, *spain, 20)]))
+
+
+@pytest.mark.parametrize("api_down", [False, True])
+def test_medals_of_the_year_asked_for(api_down):
+    """The run in which a lookup failed was answered from the all-time table."""
+    W = "https://en.wikipedia.org/wiki/"
+    pages = {W + "All-time_Olympic_Games_medal_table": medals("All-time Olympic Games medal table", (162, 191), (76, 58)).replace("Medal table</h2>", "Summer Olympics (1896–2024)</h2>"),
+             W + "2004_Summer_Olympics_medal_table": medals("2004 Summer Olympics medal table", (9, 12), (11, 6))}
+    c, _ = app_with(pages)
+    inner = c.app.state.engine.fetcher.get
+    from ledger.fetch import FetchResult
+
+    async def get(url, **k):
+        if "w/api.php" in url:
+            if api_down:
+                return FetchResult(url, url, 429, "", "", error_reason="http_429")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(url).query)
+            if "titles" in q:
+                have = {u.rsplit("/", 1)[1].replace("_", " ") for u in pages}
+                return FetchResult(url, url, 200, "application/json", json.dumps({"query": {"pages": [{"title": t, **({} if t in have else {"missing": True})} for t in q["titles"][0].split("|")]}}))
+            return FetchResult(url, url, 200, "application/json", json.dumps({"query": {"search": [{"title": "All-time Olympic Games medal table"}]}}))
+        if "bing.com" in url:
+            return FetchResult(url, url, 200, "text/xml", f"<rss><channel><item><link>{W}All-time_Olympic_Games_medal_table</link></item></channel></rss>")
+        return await inner(url, **k)
+
+    c.app.state.engine.fetcher.get = get
+    results, opened = agent(c, "2004 Athens Summer Olympics overall medal table Japan Spain silver bronze medals")
+    assert results[0]["url"].endswith("2004_Summer_Olympics_medal_table"), results
+    assert "Japan | 9 | 12" in opened[0][1] and "Spain | 11 | 6" in opened[0][1] and "162" not in opened[0][1], opened[0][1]
+
+
+def test_lambda_first_slice_holds_the_fact_and_no_look_alike():
+    import re as _re
+    quota = ("<title>Lambda quotas - AWS Lambda</title><body><h1>Lambda quotas</h1><p>Code can run for up to 30 minutes in a single invocation (up to 90 minutes for Lambda Managed Instances functions) and a single function can use up to 10,240 MB of memory.</p>"
+             + tbl("", ["Resource", "Quota"], [("Function memory allocation", "128 MB to 10,240 MB, in 1-MB increments.<p><b>Note:</b> Lambda allocates CPU power in proportion to memory. At 1,769 MB, a function has the equivalent of one vCPU.</p>"), ("Function timeout", "1,800 seconds")])
+             + tbl("", ["Resource", "Quota"], [("Memory allocated across all MicroVMs", "800 GB")]) + "<p>Memory, CPU and timeout limits of other kinds.</p>" * 40 + "</body>")
+    price = ("<title>AWS Lambda Pricing</title><body><svg><title>facebook</title></svg><h1>AWS Lambda pricing</h1><h2>Lambda Event Functions Pricing</h2><div>Lambda Event Functions are priced based on the number of requests served. You choose the memory allocated to your function. "
+             "The free tier includes one million requests and 400,000 GB-seconds per month.</div><h2>Example 1</h2>" + BR + "".join(f"<p>Unrelated paragraph {i} about price per month.</p>" for i in range(200)) + "</body>")
+    c, _ = app_with({"https://aws.amazon.com/lambda/pricing/": price, "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html": quota})
+    seen = {}
+    for role in ("finance", "engineering"):
+        f = post(c, "/find", query="AWS Lambda launch review", role=role, freshness=None)["results"][0]
+        out = post(c, "/inspect", url=f["url"], query="AWS Lambda launch review")["outline"]
+        seen[role] = (f["why"], post(c, "/open", url=f["url"], slice_id=out[0]["slice_id"])["content"])
+        assert len(out) > 1  # the wider evidence is still one step away
+    why, text = seen["finance"]
+    assert "free tier includes one million requests" in why and "facebook" not in text and "2 million" not in text and "3 million" not in text, text
+    assert "free tier provides 1 million requests per month" in text
+    why, text = seen["engineering"]
+    assert "10,240 MB" in why and "function can use up to 10,240 MB of memory" in text and "1,769" not in text and "800 GB" not in text, text

@@ -120,6 +120,16 @@ def content_words(query: str) -> list[str]:
     return out
 
 
+def year_titles(core: str) -> list[str]:
+    """Article names behind "2004 Athens Summer Olympics overall medal table": the host city is not part of them."""
+    m = re.search(r"\b((?:1[89]|20)\d{2})\s+([A-Z][\w'’-]+)\s+((?:[A-Z][\w'’-]+\s+){1,3})(?:overall\s+|final\s+|full\s+)?(medal\s+table|medals?)?", core + " ")
+    if not m:
+        return []
+    event = " ".join(m.group(3).split())
+    table = [f"{m.group(1)} {event} medal table"] if m.group(4) else []
+    return [*table, f"{m.group(1)} {event}"]
+
+
 def query_entities(query: str) -> list[str]:
     """Proper-noun phrases ("Golden Gate Bridge", "2016 Canadian"), longest first."""
     out: list[str] = []
@@ -493,6 +503,9 @@ class WebDiscoverer:
 
     async def _json(self, url: str, deadline: Deadline) -> Any:
         res = await self.fetcher.get(url, deadline=deadline, allow_js=False)
+        if res.status_code != 200 and res.status_code not in (400, 401, 403, 404) and "wikipedia.org/w/api.php" in url and deadline.remaining() > 8:
+            await asyncio.sleep(0.5)
+            res = await self.fetcher.get(url, deadline=deadline, allow_js=False)
         if res.status_code != 200 or not res.body:
             return None
         try:
@@ -734,6 +747,14 @@ class WebDiscoverer:
         found = interleave([r for r in results if isinstance(r, list)])
         return (named + [u for u in found if u not in named])[:9]
 
+    async def year_pages(self, query: str, deadline: Deadline) -> list[str]:
+        """Second try for "2004 ... medal table" when nothing read so far is about that year."""
+        core = plan_query(query).core
+        guesses = [wiki_url(t) for t in year_titles(core)[:4]]
+        found = interleave([await self._wiki_titles(core, deadline), await self._existing(guesses, deadline)])
+        year = re.search(r"\b(?:1[89]|20)\d{2}\b", core)
+        return [u for u in found if year and year.group(0) in unquote(u)][:3]
+
     async def _wiki_titles(self, core: str, deadline: Deadline) -> list[str]:
         """Existing articles whose exact title appears in the question."""
         names: list[str] = []
@@ -754,7 +775,8 @@ class WebDiscoverer:
                     if gram[0].lower() in _FILLER_WORDS:
                         continue
                     names.append(" ".join(gram).strip(".'’"))
-        names = sorted(dict.fromkeys(names), key=lambda x: -len(x.split()))[:50]
+        names = [*year_titles(core), *sorted(dict.fromkeys(names), key=lambda x: -len(x.split()))]
+        names = list(dict.fromkeys(names))[:50]
         if not names:
             return []
         params = urlencode({"action": "query", "titles": "|".join(names), "redirects": 1, "format": "json", "formatversion": 2})

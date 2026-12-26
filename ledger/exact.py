@@ -149,6 +149,17 @@ def identifier_rows(page: PageRecord, query: str) -> ExactRows | None:
     return ExactRows(best[:8], [], float(len(best)), len(best))
 
 
+def covers_year(page: PageRecord, rows: ExactRows, query: str) -> bool:
+    """False for "all-time medal table" when the question is about 2004: right row, wrong table."""
+    plan = plan_query(query)
+    years = set(_YEAR_RE.findall(plan.core))
+    if plan.statement or not years:
+        return True
+    b = rows.blocks[0]
+    shown = " ".join([page.title or "", page.url, b.caption or "", *b.heading_path, *b.col_headers, *(c for x in rows.blocks for c in x.cells)])
+    return bool(years & set(_YEAR_RE.findall(re.sub(r"\b\d{4}\s*[-–]\s*\d{4}\b", " ", shown))))
+
+
 def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     """Rows whose label is named in the question, from the best-fitting table."""
     plan = plan_query(query)

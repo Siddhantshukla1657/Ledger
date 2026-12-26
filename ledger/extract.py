@@ -406,7 +406,8 @@ def extract_page(
     except Exception:
         tree = lxml_html.fromstring("<html><body></body></html>")
 
-    title_nodes = tree.xpath("//title/text()")
+    # Icons drawn in the page (<svg><title>Facebook</title>) have titles of their own.
+    title_nodes = tree.xpath("//title[not(ancestor::*[local-name()='svg'])]/text()") or tree.xpath("//title/text()")
     title = normalize_text(" ".join(title_nodes)) if title_nodes else ""
 
     # Canonical URL check
@@ -616,7 +617,10 @@ def extract_page(
             elif tag == "li":
                 flush_direct()
                 text = normalize_text(child.text_content())
-                add_block("list_item", text, child)
+                if len(text) > 1500 and ((child.get("role") or "").lower() == "tabpanel" or child.xpath("ancestor::*[@role='tabpanel']")) and child.xpath(".//h1|.//h2|.//h3|.//h4|.//p|.//table"):
+                    walk(child)  # a whole tab or accordion panel, built as a list entry: it has sections of its own
+                else:
+                    add_block("list_item", text, child)
             elif tag == "table":
                 flush_direct()
                 # Check if preceding block is a short financial/section title (e.g. "Consolidated Balance Sheets")
