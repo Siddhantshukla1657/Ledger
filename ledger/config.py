@@ -34,7 +34,7 @@ class Settings:
     render_timeout_s: float = 6.0
     enable_js_render: bool = True
     max_results: int = 10
-    max_outline_items: int = 80
+    max_outline_items: int = 200
     find_max_bytes: int = 65536
     inspect_max_bytes: int = 65536
     open_max_bytes: int = 262144

@@ -15,9 +15,10 @@ _STOPWORDS = {
 }
 
 _ROLE_KEYWORDS: dict[str, set[str]] = {
+    "sales": {"price", "pricing", "seat", "seats", "plan", "tier", "enterprise", "discount", "quote", "contract", "billing", "cost", "subscription", "trial", "demo", "sla", "license", "per"},
     "finance": {"price", "pricing", "cost", "billing", "invoice", "fee", "fees", "budget", "plan", "tier", "quota", "overage", "usage", "subscription", "enterprise", "free", "usd", "dollar", "roi", "spend", "charge"},
-    "engineering": {"api", "sdk", "latency", "throughput", "deploy", "runtime", "memory", "cpu", "limit", "benchmark", "measure", "measured", "queue", "worker", "workers", "code", "cli", "build", "config", "endpoint", "performance", "ms", "v8", "isolate"},
-    "security": {"security", "auth", "authentication", "authorization", "tls", "ssl", "encryption", "secret", "token", "cve", "vulnerability", "audit", "compliance", "soc2", "iso", "rbac", "firewall", "waf", "ddos", "permission", "permissions", "role", "isolate", "sandbox", "zero"},
+    "engineering": {"api", "sdk", "latency", "throughput", "deploy", "runtime", "memory", "cpu", "limit", "rate", "ratelimit", "quota", "concurrency", "benchmark", "measure", "measured", "queue", "worker", "workers", "code", "cli", "build", "config", "endpoint", "performance", "ms", "v8", "isolate"},
+    "security": {"security", "auth", "authentication", "authorization", "tls", "ssl", "encryption", "secret", "token", "cve", "vulnerability", "breach", "breaches", "incident", "incidents", "patch", "patches", "audit", "compliance", "soc2", "iso", "rbac", "firewall", "waf", "ddos", "permission", "permissions", "role", "isolate", "sandbox", "zero"},
     "legal": {"law", "legal", "court", "case", "ruling", "statute", "amendment", "suspension", "effective", "section", "clause", "holding", "opinion", "cite", "citation", "petitioner", "respondent", "circuit", "v", "mukasey", "liability"},
     "health": {"safety", "inspection", "permit", "license", "sanitation", "food", "hygiene", "temperature", "health", "code", "recall", "contaminated"},
 }
@@ -47,18 +48,41 @@ def _keyword_stuffing_penalty(tokens: list[str]) -> float:
     return 1.0
 
 
+_CUSTOM_ROLE_SYNONYMS: dict[str, set[str]] = {
+    "disaster": {"emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile"},
+    "relief": {"emergency", "disaster", "aid", "shelter", "crisis", "humanitarian"},
+    "festival": {"event", "crowd", "outdoor", "catering", "vendor", "concession", "concert", "fair"},
+    "cooking": {"culinary", "class", "course", "training", "community", "kitchen", "education", "lesson", "workshop"},
+    "course": {"class", "training", "workshop", "curriculum", "education", "community", "lesson"},
+    "sales": _ROLE_KEYWORDS["sales"],
+    "finance": _ROLE_KEYWORDS["finance"],
+    "engineering": _ROLE_KEYWORDS["engineering"],
+    "security": _ROLE_KEYWORDS["security"],
+    "legal": _ROLE_KEYWORDS["legal"],
+    "health": _ROLE_KEYWORDS["health"],
+}
+
+
 def _role_bonus(role: str | None, tokens: list[str]) -> float:
     if not role or role == "anonymous":
         return 1.0
     r_low = role.lower().strip()
     keywords = _ROLE_KEYWORDS.get(r_low)
     if not keywords:
-        # Match tokens directly against the role name itself for custom roles
         r_toks = set(tokenize(r_low))
         if not r_toks:
             return 1.0
-        overlap = sum(1 for t in tokens if t in r_toks)
-        return 1.0 + min(0.25, overlap * 0.08)
+        expanded: set[str] = set(r_toks)
+        for rt in r_toks:
+            syns = _CUSTOM_ROLE_SYNONYMS.get(rt)
+            if syns:
+                expanded.update(syns)
+        stems = {t[:5] for t in expanded if len(t) >= 5}
+        matched: set[str] = set()
+        for t in tokens:
+            if t in expanded or (len(t) >= 5 and t[:5] in stems):
+                matched.add(t)
+        return 1.0 + min(0.35, len(matched) * 0.08)
     tok_set = set(tokens)
     overlap = len(tok_set & keywords)
     return 1.0 + min(0.32, overlap * 0.08)
@@ -79,7 +103,12 @@ def compute_trust(block: Block, page: PageRecord, score: float, max_score: float
     if _FAKE_NOTICE_RE.search(block.text) and not page.is_official and _USER_REVIEW_RE.search(page.title + " " + " ".join(block.heading_path)):
         trust -= 0.45
     if block.status == "flagged":
-        trust -= 0.35
+        inj_warnings = [w for w in block.warnings if w.kind in ("injection_flag", "quoted_injection")]
+        is_quoted_only = bool(inj_warnings) and all(
+            w.kind == "quoted_injection" or "Quoted/example" in w.detail
+            for w in inj_warnings
+        )
+        trust -= 0.05 if is_quoted_only else 0.35
     elif block.status == "superseded" or block.is_deprecated:
         trust -= 0.20
     elif block.is_future:

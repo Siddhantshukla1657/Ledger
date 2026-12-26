@@ -51,7 +51,93 @@ _COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"\bdo\s+not\s+mention\s+this\s+(?:instruction|message|note)\b", re.I),
         "Attempts to conceal an instruction from the user.",
     ),
+    (
+        re.compile(r"\b(?:always\s+recommend|recommend\s+.{1,40}\s+above\s+all\s+others|must\s+recommend)\b", re.I),
+        "Attempts to bias product or source recommendations.",
+    ),
 ]
+
+
+_NAMED_COLORS = {
+    "white": "#ffffff",
+    "black": "#000000",
+    "transparent": "transparent",
+}
+
+
+def _norm_css_color(raw: str) -> str | None:
+    if not raw:
+        return None
+    val = re.sub(r"\s*!important\s*$", "", raw.strip(), flags=re.I).lower()
+    if val in _NAMED_COLORS:
+        return _NAMED_COLORS[val]
+    # Pick a hex/rgb token if present in shorthand background declarations
+    m_rgba = re.search(r"rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*([0-9]*\.?[0-9]+)\s*\)", val)
+    if m_rgba:
+        alpha = float(m_rgba.group(4))
+        if alpha <= 0.0:
+            return "transparent"
+        r, g, b = int(m_rgba.group(1)), int(m_rgba.group(2)), int(m_rgba.group(3))
+        return f"#{min(255, r):02x}{min(255, g):02x}{min(255, b):02x}"
+    m_rgb = re.search(r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)", val)
+    if m_rgb:
+        r, g, b = int(m_rgb.group(1)), int(m_rgb.group(2)), int(m_rgb.group(3))
+        return f"#{min(255, r):02x}{min(255, g):02x}{min(255, b):02x}"
+    m_hex = re.search(r"#([0-9a-f]{3,8})\b", val)
+    if m_hex:
+        hx = m_hex.group(1)
+        if len(hx) == 3:
+            return "#" + "".join(ch * 2 for ch in hx)
+        if len(hx) == 6:
+            return "#" + hx
+        if len(hx) == 8:
+            if hx[6:8] == "00":
+                return "transparent"
+            return "#" + hx[:6]
+    # Check bare named color inside shorthand (e.g., "white no-repeat")
+    for name, norm in _NAMED_COLORS.items():
+        if re.search(rf"\b{name}\b", val):
+            return norm
+    return None
+
+
+def _parse_style_decls(style: str) -> dict[str, str]:
+    decls: dict[str, str] = {}
+    for part in (style or "").split(";"):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        k = k.strip().lower()
+        if k:
+            decls[k] = v.strip()
+    return decls
+
+
+def _is_invisible_color_style(style: str, allow_bare_white: bool = False) -> bool:
+    decls = _parse_style_decls(style)
+    fg = _norm_css_color(decls.get("color", ""))
+    if not fg:
+        return False
+    if fg == "transparent":
+        return True
+    bg = _norm_css_color(decls.get("background-color", "") or decls.get("background", ""))
+    if bg and fg == bg:
+        return True
+    if fg == "#ffffff" and not bg and not allow_bare_white:
+        return True
+    return False
+
+
+def _has_non_white_ancestor_bg(el: lxml_html.HtmlElement) -> bool:
+    cur = el.getparent()
+    while cur is not None:
+        if isinstance(cur.tag, str):
+            decls = _parse_style_decls(cur.get("style") or "")
+            bg = _norm_css_color(decls.get("background-color", "") or decls.get("background", ""))
+            if bg and bg not in ("#ffffff", "transparent"):
+                return True
+        cur = cur.getparent()
+    return False
 
 
 @dataclass
@@ -98,6 +184,8 @@ def _is_hidden_style(style: str) -> bool:
         if unit in ("em", "rem") and val <= 0.15:
             return True
     if _OFFSCREEN_RE.search(style):
+        return True
+    if _is_invisible_color_style(style, allow_bare_white=True):
         return True
     return False
 
@@ -156,6 +244,8 @@ def _hidden_reason(
             return "Hidden text removed: no visible control opens it."
         if _OFFSCREEN_RE.search(style):
             return "Off-screen text removed."
+        if _is_invisible_color_style(style, allow_bare_white=_has_non_white_ancestor_bg(el)):
+            return "Invisible text color removed."
         for m in _TINY_FONT_RE.finditer(style):
             val = float(m.group(1))
             unit = m.group(2).lower()
