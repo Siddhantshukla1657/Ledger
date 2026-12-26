@@ -188,6 +188,9 @@ def analyze_freshness(
     seen_global: set[tuple[str, str]] = set()
 
     for metric, entries in by_metric.items():
+        distinct_urls = {b.url for b, _ in entries}
+        if len(distinct_urls) < 2:
+            continue
         distinct_vals = {val for _, val in entries}
         if len(distinct_vals) < 2:
             continue

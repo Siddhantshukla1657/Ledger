@@ -395,7 +395,7 @@ def extract_page(
     is_official = _is_official_page(final_url, tree, title)
 
     # Remove hidden / off-screen / comment text
-    safety = sanitize_tree(tree)
+    safety = sanitize_tree(tree, url=final_url)
 
     body = tree.find(".//body")
     root = body if body is not None else tree
@@ -530,6 +530,8 @@ def extract_page(
                     heading_stack[:] = [(l, h) for l, h in heading_stack if l < 2]
                     heading_stack.append((2, dtext))
                     add_block("heading", dtext, child)
+                elif dtext and len(dtext) < 140 and _TABLE_NOTE_RE.search(dtext):
+                    add_block("paragraph", dtext, child)
                 else:
                     walk(child)
             else:

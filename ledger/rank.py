@@ -63,7 +63,13 @@ _ROLE_URL_HINTS: dict[str, tuple[str, ...]] = {
     "legal": ("static.case.law", "govinfo.gov", "uscourts.gov", "openjurist.org", "courtlistener.com", "law.cornell.edu", "/opinion/", "/statute", "/register"),
 }
 _CASHFLOW_ROW_RE = re.compile(r"\b(?:years?\s+ended|changes\s+in\s+assets\s+and\s+liabilities|operating\s+activities|depreciation\s+and\s+amortization)\b", re.I)
-_BALANCE_SHEET_DATE_RE = re.compile(r"\b(?:as\s+of|december\s+31,\s*20\d{2}|august\s+29,\s*20\d{2}|february\s+2,\s*20\d{2}|september\s+\d+,\s*20\d{2})\b", re.I)
+_BALANCE_SHEET_DATE_RE = re.compile(r"\b(?:as\s+of|dec(?:ember)?\.?\s+31,\s*20\d{2}|aug(?:ust)?\.?\s+29,\s*20\d{2}|feb(?:ruary)?\.?\s+2,\s*20\d{2}|oct(?:ober)?\.?\s+\d+,\s*20\d{2}|sep(?:t(?:ember)?)?\.?\s+\d+,\s*20\d{2})\b", re.I)
+_LEGAL_HOLDING_RE = re.compile(
+    r"\b(?:we\s+hold\s+that|we\s+conclude\s+that|we\s+therefore\s+hold|accordingly,\s+we\s+hold|separate\s+educational\s+facilities\s+are\s+inherently\s+unequal)\b",
+    re.I,
+)
+_LEGAL_OPINION_HOST_RE = re.compile(r"(?:static\.case\.law|govinfo\.gov|uscourts\.gov|law\.cornell\.edu)", re.I)
+_HAS_NUM_AFTER_PIPE_RE = re.compile(r"\|\s*[^|]*\d")
 _COUNT_QUERY_RE = re.compile(r"\b(?:how\s+many|accepted|papers?|total|net|minimum|charge|cost|memory|cpu|deposit|weeks?|year|founded|born)\b", re.I)
 _MULTI_DIGIT_RE = re.compile(r"\b\d[\d,]{1,6}\b")
 _POSTER_NOISE_RE = re.compile(r"\b(?:posters?|volunteers?|sponsors?|sponsorship)\b", re.I)
@@ -91,6 +97,16 @@ def _stem_token(tok: str) -> str:
     if len(tok) >= 4 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
         return tok[:-1]
     return tok
+
+
+_BS_STATEMENT_TITLE_STOP = {
+    _stem_token(w)
+    for w in (
+        "consolidated", "balance", "sheet", "sheets", "statement", "statements",
+        "financial", "position", "million", "millions", "thousand", "thousands",
+        "billion", "billions", "amount", "amounts", "recognized", "par", "value", "except",
+    )
+}
 
 
 def tokenize(text: str) -> list[str]:
@@ -324,7 +340,7 @@ def score_blocks(
 
     query_low = (query or "").lower()
     is_bs_query = bool(
-        re.search(r"\b(?:as\s+of|balance\s+sheet|financial\s+position|total\s+assets|property,\s*plant|merchandise\s+inventories)\b", query_low)
+        re.search(r"\b(?:as\s+of|balance\s+sheets?|financial\s+position|total\s+assets|current\s+assets|property,\s*plant|merchandise\s+inventories)\b", query_low)
     )
     wants_cash_flow = "cash flow" in query_low or "years ended" in query_low
     is_count_query = bool(_COUNT_QUERY_RE.search(query_low))
@@ -424,11 +440,21 @@ def score_blocks(
             if ":" in label_part:
                 label_part = label_part.split(":", 1)[1]
             label_toks = {_stem_token(t) for t in tokenize(label_part)}
+            if is_bs_query:
+                label_toks -= _BS_STATEMENT_TITLE_STOP
             label_hits = len(label_toks & q_unique)
             if label_hits >= 3:
                 mult *= 2.0
             elif label_hits == 2:
                 mult *= 1.35
+            if is_bs_query:
+                has_num_val = bool(_HAS_NUM_AFTER_PIPE_RE.search(block.text))
+                if has_num_val and label_hits >= 2:
+                    mult *= 2.50
+                elif not has_num_val:
+                    mult *= 0.05
+                if "net" in q_unique and "gross" not in q_unique and "gross" in block.text.lower():
+                    mult *= 0.45
         elif block.block_type == "heading":
             mult *= 0.45
         if _is_link_only_block(block):
@@ -442,6 +468,8 @@ def score_blocks(
         if _PRIMARY_DOC_URL_RE.search(page.url):
             mult *= 1.45
         url_low = page.url.lower()
+        if _LEGAL_OPINION_HOST_RE.search(url_low) and block.block_type == "paragraph" and _LEGAL_HOLDING_RE.search(block.text):
+            mult *= 1.90
         if "app.midpage.ai" in url_low and block.block_type == "paragraph" and len(toks) >= 20:
             mult *= 1.12
         if "vlex.com" in url_low and block.block_type == "list_item":

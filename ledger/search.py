@@ -491,28 +491,39 @@ def _search_sec_edgar(query: str) -> list[SearchCandidate]:
         if re.search(r"financial\s+position", query, re.I)
         else "Consolidated Balance Sheets"
     )
-    try:
-        resp = httpx.get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={
-                "q": stmt_q,
-                "entityName": entity,
-                "forms": form,
-                "dateRange": "custom",
-                "startdt": f"{yr}-01-01",
-                "enddt": f"{yr + 1}-06-30",
-            },
-            headers={"User-Agent": _SEC_UA},
-            timeout=8.0,
-        )
-        if resp.status_code != 200:
+    def _run_efts(q_text: str) -> list[dict[str, Any]]:
+        params: dict[str, str] = {
+            "entityName": entity,
+            "forms": form,
+            "dateRange": "custom",
+            "startdt": f"{yr}-01-01",
+            "enddt": f"{yr + 1}-06-30",
+        }
+        if q_text:
+            params["q"] = q_text
+        try:
+            resp = httpx.get(
+                "https://efts.sec.gov/LATEST/search-index",
+                params=params,
+                headers={"User-Agent": _SEC_UA},
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
+                return []
+            return list(resp.json().get("hits", {}).get("hits", []))
+        except Exception:
             return []
-        hits = resp.json().get("hits", {}).get("hits", [])
-    except Exception:
+
+    hits = _run_efts(stmt_q)
+    if not hits:
+        hits = _run_efts("")
+    if not hits:
         return []
 
-    scored_hits: list[tuple[int, int, SearchCandidate]] = []
-    for idx, h in enumerate(hits[:8]):
+    query_low = (query or "").lower()
+    ent_low = entity.lower()
+    scored_hits: list[tuple[int, int, int, SearchCandidate]] = []
+    for idx, h in enumerate(hits[:12]):
         src = h.get("_source") or {}
         ciks = src.get("ciks") or []
         adsh = str(src.get("adsh") or "").strip()
@@ -528,12 +539,18 @@ def _search_sec_edgar(query: str) -> list[SearchCandidate]:
         period = str(src.get("period_ending") or "")
         file_date = str(src.get("file_date") or "") or None
         names = src.get("display_names") or [entity]
-        title = f"{names[0]} Form {form} ({period or yr})"
-        # Prefer filings whose period_ending matches the requested fiscal year
-        pref = 0 if (period.startswith(str(yr)) or f"{yr}x10k" in filename.lower() or f"{yr}" in filename) else 1
+        disp = str(names[0])
+        disp_low = disp.lower()
+        title = f"{disp} Form {form} ({period or yr})"
+        fn_low = filename.lower()
+        exact_fy_miss = 0 if (period.startswith(str(yr)) or f"{yr}x10k" in fn_low or f"a{yr}" in fn_low or f"-{yr}" in fn_low) else 1
+        entity_miss = 0 if disp_low.startswith(ent_low) else 1
+        if any(bad in disp_low and bad not in query_low for bad in ("reit", "hospitality", "isports", "trust")):
+            entity_miss += 1
         scored_hits.append(
             (
-                pref,
+                exact_fy_miss,
+                entity_miss,
                 idx,
                 SearchCandidate(
                     url=url,
@@ -544,8 +561,11 @@ def _search_sec_edgar(query: str) -> list[SearchCandidate]:
                 ),
             )
         )
-    scored_hits.sort(key=lambda x: (x[0], x[1]))
-    return [c for _, _, c in scored_hits[:3]]
+    scored_hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    exact_matches = [c for fy_m, ent_m, _, c in scored_hits if fy_m == 0 and ent_m == 0]
+    if exact_matches:
+        return exact_matches[:1]
+    return [c for _, _, _, c in scored_hits[:2]]
 
 
 def _search_acl_anthology(query: str) -> list[SearchCandidate]:

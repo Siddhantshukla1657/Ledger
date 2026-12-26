@@ -224,6 +224,12 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 1800
             if target in tbl_blocks:
                 t_pos = tbl_blocks.index(target)
                 tbl_text = _window_around_target(tbl_blocks, t_pos, tbl_max)
+                if not re.search(r"\b(?:million|thousand|billion)s?\b", tbl_text, re.I):
+                    lo_scan = max(0, lo - 3)
+                    for pre_b in reversed(page.blocks[lo_scan:lo]):
+                        if re.search(r"\b(?:in\s+(?:millions|thousands|billions)|dollars\s+in)\b", pre_b.text, re.I) and len(pre_b.text) <= 160:
+                            tbl_text = f"[{pre_b.text}] {tbl_text}"
+                            break
                 if len(tbl_text) < 700 and target.heading_path:
                     summary_text = _find_summary_table_text(
                         page, target, tbl_max - len(tbl_text) - 2
@@ -253,7 +259,17 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 1800
             sec_len = sum(len(b.text) + 1 for b in sec_blocks)
 
     # Single-block or very short prose slice -> include +/- 1 safe neighbor block
-    if (len(sec_blocks) == 1 and sec_len < 1200) or sec_len < 400:
+    eff_max_chars = max_chars
+    if len(sec_blocks) == 1 and sec_len < 2000:
+        eff_max_chars = max(max_chars, 2400)
+        first_idx = safe_blocks.index(sec_blocks[0])
+        last_idx = first_idx
+        if first_idx > 0:
+            first_idx -= 1
+        if last_idx + 1 < len(safe_blocks):
+            last_idx += 1
+        sec_blocks = safe_blocks[first_idx : last_idx + 1]
+    elif sec_len < 400:
         first_idx = safe_blocks.index(sec_blocks[0])
         last_idx = safe_blocks.index(sec_blocks[-1])
         if first_idx > 0:
@@ -263,7 +279,7 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 1800
         sec_blocks = safe_blocks[first_idx : last_idx + 1]
 
     t_pos = sec_blocks.index(target) if target in sec_blocks else 0
-    result = _window_around_target(sec_blocks, t_pos, max_chars)
+    result = _window_around_target(sec_blocks, t_pos, eff_max_chars)
     # On 2-level docs sections (e.g. Pricing > Workers), include concise top-level intro carrying plan minimum/price
     if len(hp) == 2 and "minimum" not in result.lower() and len(result) < max_chars - 120:
         intro_blocks = [
@@ -464,6 +480,13 @@ class LedgerEngine:
                         for b in page.blocks:
                             if not b.date:
                                 b.date = cand.date
+                    # Replace generic HTML titles ("", "Document", or filename stem) with descriptive search title
+                    url_stem = urlparse(cand.url).path.rsplit("/", 1)[-1].split(".", 1)[0].lower()
+                    cur_t = (page.title or "").strip().lower()
+                    if cand.title and (not cur_t or cur_t == "document" or (url_stem and cur_t == url_stem)):
+                        page.title = cand.title
+                        for b in page.blocks:
+                            b.title = cand.title
                     fetched_map[cand.url] = page
 
         pages: list[PageRecord] = []
@@ -896,12 +919,12 @@ class LedgerEngine:
                 reverse=True,
             )
             outline = []
-            for blk in ranked_blocks[: self.settings.max_outline_items]:
+            for blk in ranked_blocks[:8]:
                 item = blk.to_outline_item()
                 item["relevance"] = round(scored_map.get(blk.slice_id, 0.0), 4)
                 outline.append(item)
         else:
-            outline = [b.to_outline_item() for b in blocks[: self.settings.max_outline_items]]
+            outline = [b.to_outline_item() for b in blocks[:40]]
 
         payload = {
             "contract": CONTRACT,

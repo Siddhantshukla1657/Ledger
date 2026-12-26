@@ -333,17 +333,52 @@ def _hidden_reason(
     return None
 
 
-def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
+_XBRL_COMMENT_RE = re.compile(r"\b(?:XBRL|Workiva|Document\s+created)\b|^\s*p:[0-9a-f]{16,}", re.I)
+
+
+_XBRL_HIDDEN_TAGS = {"ix:header", "ix:hidden", "ix:resources", "xbrli:context", "xbrli:unit"}
+
+
+def _is_xbrl_metadata_node(el: lxml_html.HtmlElement) -> bool:
+    tag = el.tag.lower() if isinstance(el.tag, str) else ""
+    if tag in _XBRL_HIDDEN_TAGS:
+        return True
+    style = (el.get("style") or "").lower()
+    if tag == "div" and "display" in style and "none" in style:
+        # Silently drop hidden containers whose descendants are purely XBRL metadata or empty spacers
+        # (NEVER drop visible inline ix:nonFraction / ix:nonNumeric data nodes!)
+        if el.xpath(".//*[name()='ix:header' or name()='ix:hidden' or name()='ix:resources' or starts-with(name(),'xbrli:')]"):
+            return True
+        if not (el.text_content() or "").strip():
+            return True
+    return False
+
+
+def sanitize_tree(tree: lxml_html.HtmlElement, url: str = "") -> SafetyReport:
     """Remove comments, non-content tags, and hidden nodes in-place."""
     report = SafetyReport()
+    is_filing_doc = (
+        "sec.gov/archives/edgar/" in (url or "").lower()
+        or any(
+            k.lower().startswith(("xmlns:ix", "xmlns:xbrl", "xmlns:us-gaap"))
+            or "xbrl.org" in str(v).lower()
+            for k, v in tree.attrib.items()
+        )
+        or bool(tree.xpath("//*[starts-with(name(),'ix:') or starts-with(name(),'xbrli:')]"))
+    )
 
-    # 1. Remove HTML comments
+    # 1. Remove HTML comments (silently ignore XBRL/Workiva generator comments)
     comments = list(tree.xpath("//comment()"))
     for comment in comments:
         parent = comment.getparent()
         if parent is not None:
+            ctext = str(getattr(comment, "text", "") or "")
             parent.remove(comment)
-            report.record_drop("HTML comment removed.")
+            if is_filing_doc:
+                if detect_command_like_text(ctext):
+                    report.record_drop("HTML comment removed.")
+            elif not _XBRL_COMMENT_RE.search(ctext):
+                report.record_drop("HTML comment removed.")
 
     # 2. Extract CSS-hidden selectors and interactive disclosure targets
     hidden_classes, hidden_ids = _extract_hidden_selectors(tree)
@@ -359,14 +394,19 @@ def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
             if tag in _DROP_TAGS:
                 node.remove(child)
                 continue
+            if _is_xbrl_metadata_node(child):
+                node.remove(child)
+                continue
             reason = _hidden_reason(child, hidden_classes, hidden_ids)
             if reason:
                 if _is_interactive_disclosure_panel(child, controlled_ids):
                     # Preserve tab/accordion content that has a visible control
                     _walk(child)
                     continue
+                child_text = child.text_content() or ""
                 node.remove(child)
-                report.record_drop(reason)
+                if not is_filing_doc or detect_command_like_text(child_text):
+                    report.record_drop(reason)
                 continue
             _walk(child)
 
