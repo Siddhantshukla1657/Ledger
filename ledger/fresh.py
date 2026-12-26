@@ -1,0 +1,250 @@
+"""Freshness and conflict detection: versions, dates, future-date ignore, superseded vs conflict."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime
+
+from .models import Block, WarningItem
+
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_LONG_DATE_RE = re.compile(
+    r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\s+(\d{1,2}),?\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_DMY_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+(" + "|".join(_MONTH_MAP.keys()) + r")\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_VERSION_RE = re.compile(r"\b(?:version\s*|v)(\d+(?:\.\d+){0,2})\b", re.IGNORECASE)
+_DEPRECATED_RE = re.compile(
+    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|suspended|suspension|revoked|withdrawn)\b",
+    re.I,
+)
+_AMENDED_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective)\b", re.I)
+
+_KEY_VALUE_RE = re.compile(
+    r"\b(limit|quota|rate limit|price|cost|seats?|timeout|retries|max|fare|schedule|plan|window|size)\b[^0-9]{0,20}(\$?\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def extract_date(text: str) -> str | None:
+    if not text:
+        return None
+    m = _ISO_DATE_RE.search(text)
+    if m:
+        return m.group(0)
+    m = _LONG_DATE_RE.search(text)
+    if m:
+        mon = _MONTH_MAP[m.group(1).lower()]
+        day = int(m.group(2))
+        yr = int(m.group(3))
+        if 1 <= day <= 31:
+            return f"{yr:04d}-{mon:02d}-{day:02d}"
+    m = _DMY_DATE_RE.search(text)
+    if m:
+        day = int(m.group(1))
+        mon = _MONTH_MAP[m.group(2).lower()]
+        yr = int(m.group(3))
+        if 1 <= day <= 31:
+            return f"{yr:04d}-{mon:02d}-{day:02d}"
+    return None
+
+
+def extract_version(text: str) -> str | None:
+    if not text:
+        return None
+    m = _VERSION_RE.search(text)
+    return m.group(1) if m else None
+
+
+def is_deprecated_text(text: str) -> bool:
+    return bool(text and _DEPRECATED_RE.search(text))
+
+
+def _parse_iso(d: str | None) -> date | None:
+    if not d:
+        return None
+    try:
+        return datetime.strptime(d[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _today(today_override: str | None = None) -> date:
+    parsed = _parse_iso(today_override)
+    return parsed if parsed else date.today()
+
+
+def is_future_date(d: str | None, today_override: str | None = None) -> bool:
+    parsed = _parse_iso(d)
+    if not parsed:
+        return False
+    return parsed > _today(today_override)
+
+
+def _version_tuple(v: str | None) -> tuple[int, ...]:
+    if not v:
+        return ()
+    parts: list[int] = []
+    for p in v.split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            break
+    return tuple(parts)
+
+
+def _extract_claims(block: Block) -> list[tuple[str, str]]:
+    """Extract normalized (metric_key, value) pairs from a block."""
+    claims: list[tuple[str, str]] = []
+    for m in _KEY_VALUE_RE.finditer(block.text):
+        key = m.group(1).lower().rstrip("s")
+        val = m.group(2).lower().replace(",", "")
+        claims.append((key, val))
+    return claims
+
+
+def analyze_freshness(
+    blocks: list[Block],
+    today_override: str | None = None,
+) -> list[WarningItem]:
+    """Annotate blocks as current, superseded, conflict, or future-dated in place."""
+    if not blocks:
+        return []
+
+    global_warnings: list[WarningItem] = []
+    today = _today(today_override)
+
+    # First flag any future-dated blocks so they do not override current facts
+    active_blocks: list[Block] = []
+    for b in blocks:
+        parsed = _parse_iso(b.date)
+        if parsed and parsed > today:
+            b.is_future = True
+            msg = f"Future-dated change ({b.date}) ignored until effective."
+            if not any(w.kind == "future_dated" for w in b.warnings):
+                b.warnings.append(WarningItem(kind="future_dated", detail=msg))
+            continue
+        active_blocks.append(b)
+
+    # Group blocks that make numeric claims about the same metric key
+    by_metric: dict[str, list[tuple[Block, str]]] = {}
+    for b in active_blocks:
+        for key, val in _extract_claims(b):
+            by_metric.setdefault(key, []).append((b, val))
+
+    seen_global: set[tuple[str, str]] = set()
+
+    for metric, entries in by_metric.items():
+        distinct_vals = {val for _, val in entries}
+        if len(distinct_vals) < 2:
+            continue
+
+        # Sort candidates by (official, date, version) descending
+        def sort_key(item: tuple[Block, str]) -> tuple[int, str, tuple[int, ...]]:
+            blk = item[0]
+            return (
+                1 if blk.is_official else 0,
+                blk.date or "",
+                _version_tuple(blk.version),
+            )
+
+        official_entries = [(b, v) for b, v in entries if b.is_official and not b.is_deprecated]
+        unofficial_entries = [(b, v) for b, v in entries if not b.is_official]
+
+        # Case 1: Unofficial page disagrees with an official page -> conflict (never let spam override official)
+        if official_entries and unofficial_entries:
+            off_vals = {v for _, v in official_entries}
+            unoff_vals = {v for _, v in unofficial_entries}
+            if off_vals != unoff_vals:
+                for blk, _ in entries:
+                    if blk.status != "flagged":
+                        blk.status = "conflict"
+                    if not any(w.kind == "conflict" for w in blk.warnings):
+                        blk.warnings.append(
+                            WarningItem(
+                                kind="conflict",
+                                detail=f"Conflicting values for '{metric}' between official and non-official sources.",
+                            )
+                        )
+                gk = ("conflict", metric)
+                if gk not in seen_global:
+                    seen_global.add(gk)
+                    global_warnings.append(
+                        WarningItem(
+                            kind="conflict",
+                            detail=f"Conflicting values for '{metric}': returning both sources.",
+                        )
+                    )
+                continue
+
+        # Case 2: Clear newer official date or version supersedes older values
+        ranked = sorted(entries, key=sort_key, reverse=True)
+        top_blk, top_val = ranked[0]
+        top_date = _parse_iso(top_blk.date)
+        top_ver = _version_tuple(top_blk.version)
+
+        has_clear_winner = False
+        for blk, val in ranked[1:]:
+            if val == top_val:
+                continue
+            blk_date = _parse_iso(blk.date)
+            blk_ver = _version_tuple(blk.version)
+            newer_date = bool(top_date and blk_date and top_date > blk_date)
+            newer_ver = bool(top_ver and blk_ver and top_ver > blk_ver)
+            if newer_date or newer_ver or blk.is_deprecated:
+                has_clear_winner = True
+                if blk.status != "flagged":
+                    blk.status = "superseded"
+                detail = f"Superseded by a newer entry ({top_blk.date or ('v' + (top_blk.version or '?'))})."
+                if not any(w.kind == "superseded" for w in blk.warnings):
+                    blk.warnings.append(WarningItem(kind="superseded", detail=detail))
+                gk = ("superseded", metric)
+                if gk not in seen_global:
+                    seen_global.add(gk)
+                    global_warnings.append(
+                        WarningItem(
+                            kind="superseded",
+                            detail=f"Older value for '{metric}' marked superseded.",
+                        )
+                    )
+
+        # Case 3: No clear date/version winner -> mark all differing blocks as conflict
+        if not has_clear_winner:
+            for blk, _ in entries:
+                if blk.status != "flagged":
+                    blk.status = "conflict"
+                if not any(w.kind == "conflict" for w in blk.warnings):
+                    blk.warnings.append(
+                        WarningItem(
+                            kind="conflict",
+                            detail=f"Conflicting values for '{metric}' with no clear newer official source.",
+                        )
+                    )
+            gk = ("conflict", metric)
+            if gk not in seen_global:
+                seen_global.add(gk)
+                global_warnings.append(
+                    WarningItem(
+                        kind="conflict",
+                        detail=f"Conflicting values for '{metric}': returning both sources.",
+                    )
+                )
+
+    return global_warnings
