@@ -9,6 +9,8 @@ usage() {
     'PORT        Local engine port (default: 8787)' \
     'QUERY       Query your engine can answer (check mode only)' \
     'NAME        Participant name to show on the leaderboard (required for a new run)' \
+    'TEAM_NAME   Team name to show on the leaderboard (required for a new run)' \
+    'EMAIL       Private contact email for organizers (required for a new run)' \
     'ENGINE_NAME Engine name (default: My engine)' \
     'RESUME      Private id.key handle for an interrupted run (practice or final mode)' \
     'BENCHMARK_URL  Service origin (default: https://bench.hack.produck.dev)'
@@ -25,13 +27,15 @@ if (( $# )); then usage >&2; exit 2; fi
 : "${MODE:=check}"
 : "${BENCHMARK_URL:=https://bench.hack.produck.dev}"
 : "${ENGINE_NAME:=My engine}"
-export PORT QUERY MODE BENCHMARK_URL ENGINE_NAME NAME RESUME
+export PORT QUERY MODE BENCHMARK_URL ENGINE_NAME NAME TEAM_NAME EMAIL RESUME
 
 case "$MODE" in
   check) ;;
   practice|final)
     if [[ -z "${RESUME:-}" ]]; then
       : "${NAME:?Set NAME to your participant name}"
+      : "${TEAM_NAME:?Set TEAM_NAME to your team name}"
+      : "${EMAIL:?Set EMAIL to your contact email}"
     fi
     ;;
   *) printf "MODE must be check, practice, or final\n" >&2; exit 2 ;;
@@ -53,7 +57,7 @@ fi
 
 # Put the engine and its children in a separate process group for cleanup.
 set -m
-( unset RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
+( unset EMAIL RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
 engine_pid=$!
 set +m
 trap 'kill -- "-$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true' EXIT
@@ -76,7 +80,7 @@ fi
 node --input-type=module <<'JS'
 import { setTimeout as sleep } from "node:timers/promises";
 
-const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, RESUME } = process.env;
+const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, TEAM_NAME, EMAIL, RESUME } = process.env;
 const contract = "agent-search/1";
 const engine = `http://127.0.0.1:${PORT}`;
 const limits = { "/find": 65536, "/inspect": 65536, "/open": 262144 };
@@ -187,8 +191,10 @@ async function play() {
   } else {
     const name = NAME.trim();
     if (!name || name.length > 60) throw new Error("NAME must be 1 to 60 characters");
+    const teamName = TEAM_NAME.trim();
+    if (!teamName || teamName.length > 80) throw new Error("TEAM_NAME must be 1 to 80 characters");
     ({ runId, runKey } = await request("/v1/runs", {
-      name, engineName: ENGINE_NAME, builtOn: [], kind: MODE, contract, event: "flame",
+      name, teamName, email: EMAIL.trim().toLowerCase(), engineName: ENGINE_NAME, builtOn: [], kind: MODE, contract, event: "flame",
     }));
   }
   const path = `/v1/runs/${encodeURIComponent(runId)}`;

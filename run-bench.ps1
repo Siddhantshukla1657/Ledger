@@ -7,7 +7,7 @@
 .EXAMPLE
     .\run-bench.ps1 -Seed 99
 .EXAMPLE
-    .\run-bench.ps1 -Mode practice -Name "Raunak Kumar Gupta" -EngineName "Quantyx - Ledger"
+    .\run-bench.ps1 -Mode practice -Name "Siddhant" -TeamName "quantyx" -Email "you@example.com" -EngineName "Ledger"
 #>
 param(
     [ValidateSet("check", "practice", "final")]
@@ -18,6 +18,8 @@ param(
     [string]$Query = "Pine Harbor ferry weekend schedule",
     [string]$Seeds = "",
     [string]$Name = "",
+    [string]$TeamName = "",
+    [string]$Email = "",
     [string]$EngineName = "Ledger",
     [string]$Pass = "",
     [string]$Resume = "",
@@ -72,6 +74,8 @@ if (-not $EngineCmd) {
 
 if ($Mode -in @("practice", "final") -and -not $Resume) {
     if (-not $Name) { throw "Set -Name for MODE=$Mode (or pass -Resume)." }
+    if (-not $TeamName) { throw "Set -TeamName for MODE=$Mode (or pass -Resume)." }
+    if (-not $Email) { throw "Set -Email for MODE=$Mode (or pass -Resume)." }
 }
 
 Push-Location -LiteralPath $RepoRoot
@@ -115,6 +119,8 @@ try {
     $env:ENGINE_NAME = $EngineName
     if ($Seeds) { $env:LEDGER_SEEDS = $Seeds }
     if ($Name) { $env:NAME = $Name }
+    if ($TeamName) { $env:TEAM_NAME = $TeamName }
+    if ($Email) { $env:EMAIL = $Email }
     if ($Pass) { $env:PASS = $Pass }
     if ($Resume) { $env:RESUME = $Resume }
     if ($BenchmarkUrl) { $env:BENCHMARK_URL = $BenchmarkUrl }
