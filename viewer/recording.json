@@ -1,0 +1,42 @@
+{
+  "dropped_hidden_count": 4,
+  "steps": [
+    { "endpoint": "/find (team)", "ms": 38 },
+    { "endpoint": "/find (limit)", "ms": 42 }
+  ],
+  "results": [
+    {
+      "url": "http://127.0.0.1:8790/teams",
+      "slice_id": "blk_demo_team01",
+      "position": 1,
+      "status": "current",
+      "date": "2026-06-15",
+      "version": null,
+      "snippet": "Team Orion-412 uses the Pro plan (also called SkyTier-412). See current release notes for the latest limit.",
+      "warnings": []
+    },
+    {
+      "url": "http://127.0.0.1:8790/changelog/2026",
+      "slice_id": "blk_demo_lim02",
+      "position": 2,
+      "status": "current",
+      "date": "2026-10-01",
+      "version": "2.4",
+      "snippet": "For the Pro plan, the current limit is 250 requests per minute. Updated 2026-10-01.",
+      "warnings": []
+    },
+    {
+      "url": "http://127.0.0.1:8790/docs/plans",
+      "slice_id": "blk_demo_old03",
+      "position": 1,
+      "status": "superseded",
+      "date": "2025-01-10",
+      "version": "1.0",
+      "snippet": "Deprecated guide v1.0. For the Pro plan, the limit is 100 requests per minute.",
+      "warnings": [
+        { "kind": "superseded", "detail": "Superseded by a newer changelog entry (2026-10-01)." }
+      ]
+    }
+  ],
+  "outline": []
+}
