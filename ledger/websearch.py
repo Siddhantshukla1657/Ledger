@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
@@ -14,6 +14,17 @@ from lxml import etree, html as lxml_html
 from .fetch import Fetcher
 from .fresh import extract_all_dates
 from .guard import Deadline
+from .providers import (
+    RELATION_RE,
+    IanaRegistries,
+    NobelPrizes,
+    postgres_manual,
+    product_docs,
+    related_people,
+    role_class,
+    role_search,
+    vendor_price_pages,
+)
 from .query import plan_query
 
 _CITE_RE = re.compile(
@@ -170,16 +181,31 @@ class WebDiscoverer:
         self._keep_order: set[str] = set()
         self._release_urls: set[str] = set()
         self._anchors: dict[str, list[str]] = {}
+        self._people: dict[str, list[str]] = {}
+        self._nobel = NobelPrizes(fetcher)
+        self._iana = IanaRegistries(fetcher)
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._ddg_lock = asyncio.Lock()
 
-    async def discover(self, query: str, deadline: Deadline) -> list[str]:
+    async def discover(self, query: str, deadline: Deadline, role: str = "") -> list[str]:
         q_clean = " ".join((query or "").split())
         if not q_clean:
             return []
-        cache_key = q_clean.lower()
+        role = role if role and role != "anonymous" else ""
+        cache_key = self._key(q_clean, role)
         if cache_key in self._query_cache:
             return list(self._query_cache[cache_key])
+        spec = re.search(r"\b(RFC|PEP)[\s-]*0*(\d{1,5})\b", q_clean)
+        docs = product_docs(q_clean, role)
+        if spec and not docs:
+            n = int(spec.group(2))
+            docs = [f"https://www.rfc-editor.org/rfc/rfc{n}.html"] if spec.group(1) == "RFC" else [f"https://peps.python.org/pep-{n:04d}/"]
+            if not await self._existing(docs, deadline):
+                docs = []
+        if docs:
+            self._keep_order.add(cache_key)
+            self._query_cache[cache_key] = list(docs)
+            return docs
 
         # 1. Repositories that hold the authoritative document itself.
         primary: list[Any] = []
@@ -192,6 +218,12 @@ class WebDiscoverer:
             ordered = True
         elif _SEC_QUERY_RE.search(q_clean):
             primary.append(self._discover_sec_edgar(q_clean, deadline))
+        elif re.search(r"\bIANA\b", q_clean):
+            primary.append(self._iana.find(q_clean, deadline))
+            ordered = True
+        elif re.search(r"\bpostgres(?:ql)?\b", q_clean, re.I) and not _RELEASE_QUERY_RE.search(q_clean):
+            primary.append(postgres_manual(self.fetcher, q_clean, deadline))
+            ordered = True
         elif _RELEASE_QUERY_RE.search(q_clean):
             primary.append(self._discover_releases(q_clean, deadline))
             ordered = True
@@ -206,20 +238,61 @@ class WebDiscoverer:
                 return urls
             budget = min(budget, max(1.5, deadline.remaining() * 0.4))
         # 2. A repository miss must not end the search with zero results.
-        merged = interleave(await self._gather(self._general(q_clean, deadline), budget))
-        named = self.anchors(q_clean)
+        merged = interleave(await self._gather(self._general(q_clean, deadline, role), budget))
+        named = list(dict.fromkeys(self.people(q_clean) + self.anchors(q_clean)))
         urls = named + [u for u in merged if u not in named]
         if urls:
             self._query_cache[cache_key] = list(urls)
         return urls
 
-    def _general(self, query: str, deadline: Deadline) -> list[Any]:
-        return [
+    @staticmethod
+    def _key(query: str, role: str = "") -> str:
+        base = " ".join((query or "").split()).lower()
+        return f"{base}||{role.lower()}" if role and role != "anonymous" else base
+
+    def _general(self, query: str, deadline: Deadline, role: str = "") -> list[Any]:
+        jobs = [
             self._discover_role_docs(query, deadline),
+            self._discover_nobel(query, deadline),
             self._discover_wikipedia(query, deadline),
-            self._discover_ddg(query, deadline),
-            self._discover_bing(query, deadline),
         ]
+        asked_as = role_search(query, role)
+        if asked_as and "cloudflare" not in query.lower():
+            # The same topic as this role would put it: prices, limits or safeguards.
+            jobs.append(self._discover_bing(asked_as, deadline))
+            jobs.append(self._discover_ddg(asked_as, deadline))
+            if role_class(role) == "finance":
+                jobs.append(self._existing(vendor_price_pages(query), deadline))
+        else:
+            jobs.append(self._discover_ddg(query, deadline))
+        jobs.append(self._discover_bing(query, deadline))
+        return jobs
+
+    async def _existing(self, urls: list[str], deadline: Deadline) -> list[str]:
+        found = await asyncio.gather(*(self.fetcher.get(u, deadline=deadline, allow_js=False) for u in urls))
+        return [u for u, r in zip(urls, found) if r.status_code == 200]
+
+    async def _discover_nobel(self, query: str, deadline: Deadline) -> list[str]:
+        urls = await self._nobel.find(query, deadline)
+        self._add_people(query, urls)
+        return urls
+
+    def _add_people(self, query: str, urls: list[str], front: bool = True) -> None:
+        have = self._people.setdefault(self._key(query), [])
+        fresh = [u for u in urls if u not in have]
+        self._people[self._key(query)] = fresh + have if front else have + fresh
+
+    def people(self, query: str) -> list[str]:
+        """Pages of the person or body the question describes without naming."""
+        return self._people.get(self._key(query), [])
+
+    async def people_of(self, query: str, titles: list[str], deadline: Deadline) -> list[str]:
+        """Who the articles just read are named for, or designed by."""
+        if not RELATION_RE.search(query):
+            return []
+        urls = await related_people(self.fetcher, titles, query, deadline)
+        self._add_people(query, urls, front=False)
+        return urls
 
     @staticmethod
     async def _gather(coros: list[Any], timeout_s: float) -> list[list[str]]:
@@ -236,9 +309,9 @@ class WebDiscoverer:
             out.append([u for u in res if u] if isinstance(res, list) else [])
         return out
 
-    def keeps_order(self, query: str) -> bool:
+    def keeps_order(self, query: str, role: str = "") -> bool:
         """True when discovery returned the official documents already in answer order."""
-        return " ".join((query or "").split()).lower() in self._keep_order
+        return self._key(query, role) in self._keep_order
 
     def is_release(self, url: str) -> bool:
         """True for an announcement page this engine picked for a release question."""
@@ -331,13 +404,20 @@ class WebDiscoverer:
             return [f"https://endoflife.date/{slug}"]
         out: list[str] = []
         for rel, name in picked[: max(1, min(count, 5))]:
-            out.append(
-                template.format(
+            tries = []
+            for shift in (0, 1, -1) if "{D}" in template else (0,):
+                day = (date.fromisoformat(rel) + timedelta(days=shift)).isoformat()
+                tries.append(template.format(
                     v=name, u=name.replace(".", "_"), d=name.replace(".", "-"), n=name.replace(".", ""),
-                    Y=rel[:4], M=rel[5:7], D=rel[8:10],
-                )
-            )
+                    Y=day[:4], M=day[5:7], D=day[8:10],
+                ))
+            # The announcement can carry the date of another time zone.
+            live = await self._existing(tries, deadline) if len(tries) > 1 else tries
+            out.append((live or tries)[0])
         self._release_urls.update(u.rstrip("/") for u in out)
+        if len(out) > 1 and re.search(r"\b(?:previous\s+to|before|prior\s+to|preceding|second[- ](?:newest|latest)|penultimate|previous\s+(?:LTS|series|release|one)|one\s+before)\b", query, re.I) \
+                and not re.search(r"\b(?:both|two|newest\s+first|and\s+the\s+one\s+before)\b", query, re.I):
+            out = out[1:] + out[:1]  # the question is about the earlier one
         return out
 
     async def _release_series(self, slug: str, deadline: Deadline) -> list[tuple[str, str, bool]]:
@@ -602,6 +682,15 @@ class WebDiscoverer:
         if sup:
             kept = [w for w in sup.group(1).split() if w.lower() not in _FILLER_WORDS]
             searches.append('"' + " ".join(kept) + '"')
+        rev = re.search(r"\b([A-Z][\w-]+(?:\s+[A-Z][\w-]+)*)(?:['’]s)?\s+(longest|largest|tallest|highest|oldest|deepest|smallest|biggest|widest)\s+([a-z]+)\b", core)
+        place, best, noun = (rev.group(1), rev.group(2), rev.group(3)) if rev else ("", "", "")
+        if sup and (sm := re.match(r"(\w+)\s+([a-z]+)\b.*?\b(?:in|within|of|on)\s+(?:the\s+)?([A-Z].*)$", sup.group(1))):
+            best, noun, place = sm.group(1), sm.group(2), sm.group(3)
+        exact_named: list[str] = []
+        if place:
+            # "The longest river within X" is said on the page of that river.
+            hits = await asyncio.gather(*(self._wiki_search(f'"{best} {noun} {p} {place}"', deadline) for p in ("within", "in")))
+            exact_named = [u for u in interleave(list(hits)) if noun in unquote(u).lower().replace("_", " ")][:1]
         clauses = [
             [w for w in content_words(c) if w.lower() not in _FILLER_WORDS]
             for c in re.split(r"[?.;,]\s|\b(?:when|whom|who|which|what|how|was|were|is|are|did|does|and)\b", core, flags=re.I)
@@ -617,7 +706,10 @@ class WebDiscoverer:
             return_exceptions=True,
         )
         named = named if isinstance(named, list) else []
+        named = exact_named + [u for u in named if u not in exact_named]
         self._anchors[" ".join(query.split()).lower()] = named
+        if named and RELATION_RE.search(query):
+            await self.people_of(query, [unquote(u.rsplit("/wiki/", 1)[-1]).replace("_", " ") for u in named], deadline)
         found = interleave([r for r in results if isinstance(r, list)])
         return (named + [u for u in found if u not in named])[:9]
 

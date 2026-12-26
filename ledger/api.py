@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import urldefrag, parse_qsl, urlencode, urlparse, urlunparse
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
-from .evidence import build_outline, open_evidence, title_date
+from .evidence import build_outline, is_person, open_evidence, title_date
 from .exact import ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
@@ -32,8 +33,9 @@ from .guard import (
 )
 from .index import IndexStore
 from .models import Block, PageRecord, WarningItem, _normalize_iso_date, _trim_why, block_kind
+from .providers import BIO_RE, ROLE_PAGE_RE, role_class, same_page_key
 from .query import plan_query
-from .rank import compute_trust, rank_best_per_source, stem, tokenize
+from .rank import compute_trust, on_topic_pages, rank_best_per_source, role_searches, sibling_urls, stem, tokenize
 from .trace import TraceEvent, TraceLog
 from .websearch import WebDiscoverer, _CITE_RE
 
@@ -62,7 +64,8 @@ def _console_trace(endpoint: str, req: Any, resp: dict[str, Any]) -> None:
             for w in resp.get("warnings", [])[:2]:
                 print(f"   ! {one_line(w.get('detail'), 110)}", file=sys.stderr)
         elif endpoint == "/open":
-            print(f"[open] {short(req.get('url', ''))} {one_line(req.get('slice_id'), 24)} | {one_line(resp.get('content'), 260)}", file=sys.stderr)
+            width = 900 if ".sites." in (req.get("url") or "") else 260
+            print(f"[open] {short(req.get('url', ''))} {one_line(req.get('slice_id'), 24)} | {one_line(resp.get('content'), width)}", file=sys.stderr)
         elif endpoint == "/inspect" and not resp.get("outline"):
             print(f"[inspect] {short(req.get('url', ''))} | EMPTY {one_line(resp.get('warnings'), 120)}", file=sys.stderr)
         sys.stderr.flush()
@@ -296,6 +299,40 @@ def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list
     return out[:limit]
 
 
+def _title_named(page: PageRecord, query: str) -> bool:
+    title = {stem(t) for t in tokenize(re.sub(r"\s+[-–]\s+Wikipedia.*$|\([^)]*\)", "", page.title or ""))}
+    return bool(title) and title <= {stem(t) for t in tokenize(query)}
+
+
+def _people_first(
+    ranked: list[tuple[Block, PageRecord, float]], pages: list[PageRecord], people: list[str], query: str
+) -> list[tuple[Block, PageRecord, float]]:
+    """Put the person the question describes where a reader will open them.
+
+    "Birth year of the architect who designed X" is answered on the architect's
+    page, although the page about X repeats more of the question's words.
+    """
+    wanted = {same_page_key(u): i for i, u in enumerate(people)}
+    by_key = {same_page_key(p.url): p for p in pages}
+    shown = {same_page_key(it[1].url) for it in ranked}
+    top = ranked[0][2] if ranked else 1.0
+    for key, i in wanted.items():
+        page = by_key.get(key)
+        if page is not None and key not in shown and page.blocks:
+            first = next((b for b in page.blocks if b.block_type != "heading" and len(b.text) > 40), page.blocks[0])
+            ranked.append((first, page, top * 0.5))
+    hits = sorted((it for it in ranked if same_page_key(it[1].url) in wanted), key=lambda it: wanted[same_page_key(it[1].url)])
+    rest = [it for it in ranked if same_page_key(it[1].url) not in wanted]
+    if BIO_RE.search(query) or re.search(r"\b(?:nobel|laureates?)\b", query, re.I):
+        # Without a known person, any biography beats a page that merely mentions one.
+        if BIO_RE.search(query):
+            rest.sort(key=lambda it: not is_person(it[1]))
+        order = hits + rest
+    else:
+        order = rest[:1] + hits + rest[1:]  # the thing asked about, then its person
+    return [(b, p, float(len(order) - i)) for i, (b, p, _) in enumerate(order)]
+
+
 def _slim_warnings(items: list[WarningItem], limit: int = 5) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for w in items:
@@ -460,13 +497,16 @@ class LedgerEngine:
             q_url = _append_query_param(s_url, query)
             if q_url:
                 seeds.append(q_url)
+            for asked_as in role_searches(query, role):
+                if r_url := _append_query_param(s_url, asked_as):
+                    seeds.append(r_url)
         if req.seeds:
             seeds.extend(req.seeds)
         used_web_search = False
         if not seeds:
             seeds = list(self.settings.seeds)
         if not seeds and query:
-            seeds = await self.web_discoverer.discover(query, deadline)
+            seeds = await self.web_discoverer.discover(query, deadline, role)
             used_web_search = bool(seeds)
 
         # Allow caller-provided seed origins without polluting global default seeds
@@ -488,8 +528,12 @@ class LedgerEngine:
             q_tokens = _tokenize(query)
             heap = []
             seen = set()
+            seen_pages: set[str] = set()
             for seq_i, s_url in enumerate(seeds):
                 norm_s = normalize_url(s_url)
+                if same_page_key(s_url) in seen_pages:
+                    continue  # mobile or percent-encoded twin of a page already queued
+                seen_pages.add(same_page_key(s_url))
                 if norm_s not in seen and self.settings.is_origin_allowed(norm_s):
                     seen.add(norm_s)
                     # Keep the search engines' own order; URL wording says little here.
@@ -507,7 +551,7 @@ class LedgerEngine:
             skipped_count = 0
             login_warn_urls: set[str] = set()
 
-        hops_left = 0 if (not used_web_search or self.web_discoverer.keeps_order(query)) else 2
+        hops_left = 0 if (not used_web_search or self.web_discoverer.keeps_order(query, role)) else 2
         hop_urls: set[str] = set()
         if seeds:
 
@@ -593,7 +637,10 @@ class LedgerEngine:
 
                 if hops_left and deadline.remaining() > 5.0 and task_pages:
                     hops_left -= 1
-                    for hop in second_hop_urls(query, list(task_pages.values())):
+                    hops = second_hop_urls(query, list(task_pages.values()))
+                    read = [p for p in task_pages.values() if "wikipedia.org/wiki/" in p.url and (normalize_url(p.url) in hop_urls or _title_named(p, query))]
+                    asked_people = await self.web_discoverer.people_of(query, [re.sub(r"\s+[-–]\s+Wikipedia.*$", "", p.title) for p in read if p.title], deadline)
+                    for hop in list(dict.fromkeys(asked_people + hops)):
                         norm_hop = normalize_url(hop)
                         if norm_hop not in seen and self.settings.is_origin_allowed(norm_hop):
                             seen.add(norm_hop)
@@ -601,6 +648,21 @@ class LedgerEngine:
                             heapq.heappush(heap, (-1.0, seq, norm_hop, 0))
                             seq += 1
                             max_pages_budget += 1
+
+            if role != "anonymous" and not used_web_search and task_pages and deadline.remaining() > 5.0:
+                # One part of a numbered series is on topic: another part may be written for this reader.
+                on_topic = on_topic_pages(query, [p for p in task_pages.values() if not _is_serp_page(p.url, p.title)])
+                more = [u for p in on_topic[:6] for u in sibling_urls(p.url) if normalize_url(u) not in seen] if len(on_topic) < len(task_pages) else []
+                more = [u for u in dict.fromkeys(more) if self.settings.is_origin_allowed(u)][:27]
+                if more:
+                    jobs = [asyncio.ensure_future(self._fetch_and_index(u, role, index_role, deadline, account=acct)) for u in more]
+                    await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 2.5))
+                    for job in jobs:
+                        if job.done() and job.exception() is None:
+                            if job.result()[0] is not None:
+                                task_pages[normalize_url(job.result()[0].url)] = job.result()[0]
+                        else:
+                            job.cancel()
 
             if skipped_count > 0:
                 warnings.append(
@@ -615,6 +677,9 @@ class LedgerEngine:
         non_serp_pages = [p for p in pages if not _is_serp_page(p.url, p.title)]
         if non_serp_pages:
             pages = non_serp_pages
+
+        if role != "anonymous" and not used_web_search:
+            pages = on_topic_pages(query, pages)
 
         # Analyze freshness across all candidate blocks in this role index
         all_blocks = [b for p in pages for b in p.blocks]
@@ -657,7 +722,7 @@ class LedgerEngine:
         )
         if used_web_search:
             order = {normalize_url(u): i for i, u in enumerate(seeds)}
-            if self.web_discoverer.keeps_order(query):
+            if self.web_discoverer.keeps_order(query, role):
                 # Official documents, already newest first (or the one cited opinion).
                 ranked.sort(key=lambda it: order.get(normalize_url(it[1].url), 99))
             else:
@@ -667,19 +732,29 @@ class LedgerEngine:
                     for b, p, sc in ranked
                 ]
                 ranked.sort(key=lambda it: it[2], reverse=True)
+                wanted_page = ROLE_PAGE_RE.get(role_class(role))
+                if wanted_page is not None and "cloudflare" not in query.lower():
+                    # Finance opens the price list, engineering the limits, security the safeguards.
+                    ranked = [(b, p, sc * (4.0 if p.is_official and wanted_page.search(f"{p.title} {urlparse(p.url).path}") else 1.0)) for b, p, sc in ranked]
+                    ranked.sort(key=lambda it: it[2], reverse=True)
                 top_score = ranked[0][2] if ranked else 0.0
                 ranked = [it for i, it in enumerate(ranked) if i < 5 and it[2] >= 0.08 * top_score]
+                people = self.web_discoverer.people(query)
+                if people or BIO_RE.search(query):
+                    ranked = _people_first(ranked, pages, people, query)[:4]
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
         # When a question names a table row, keep only sources that show that row,
         # and a second source only if it agrees with the first.
         exact: dict[str, ExactRows] = {}
+        filing_rows: dict[str, ExactRows] = {}
         if plan_query(query).wants_table and used_web_search:
             for p in pages:
                 hit = exact_rows(p, query)
                 if hit is not None:
                     exact[p.url] = hit
         if exact:
+            filing_rows = dict(exact)
             if any(h.on_statement for h in exact.values()):
                 exact = {u: h for u, h in exact.items() if h.on_statement}
             most = max(h.labels for h in exact.values())
@@ -687,6 +762,21 @@ class LedgerEngine:
             good = sorted((u for u, h in exact.items() if h.labels == most), key=lambda u: -exact[u].score)
             figures = {u: set(re.findall(r"\d[\d,.]*", render_rows(by_url[u], exact[u].blocks, exact[u].cols).split("\n", 1)[1])) for u in good}
             keep = [good[0]] + [u for u in good[1:] if figures[u] == figures[good[0]]][:1]
+            if re.search(r"/R\d+\.htm$", keep[0]):
+                # EDGAR's R pages are views generated from the filing: cite the filing itself.
+                folder = keep[0].rsplit("/", 1)[0]
+                for u, h in filing_rows.items():
+                    if u.rsplit("/", 1)[0] == folder and not re.search(r"/R\d+\.htm$", u) and h.labels >= most:
+                        shown = set(re.findall(r"\d[\d,.]*", render_rows(by_url[u], h.blocks, h.cols).split("\n", 1)[1]))
+                        wanted = {f for f in figures[keep[0]] if "," in f}
+                        if wanted <= shown:
+                            if len(exact[keep[0]].cols) == 1 and len(h.blocks) == 1 and len(h.cols) != 1:
+                                # The filing's own table shows several years: point at the year asked for.
+                                at = [i for i, c in enumerate(h.blocks[0].cells) if wanted & set(re.findall(r"\d[\d,.]*", c))]
+                                h = replace(h, cols=at[:1] or h.cols)
+                            exact[u] = h
+                            keep = [u, keep[0]]
+                            break
             ranked = [(exact[u].blocks[0], by_url[u], float(len(keep) - i)) for i, u in enumerate(keep)]
         max_age_days = _extract_max_age_days(req.freshness)
         cutoff: date | None = None
@@ -725,7 +815,7 @@ class LedgerEngine:
             entry = blk.to_result_block(score, trust=trust, query=plan_query(query).core, related=related.get(blk.slice_id))
             # Only the contract fields: everything else is context the agent pays for.
             slim = {k: entry[k] for k in ("url", "title", "date", "trust", "why")}
-            if plan_query(query).wants_dates and used_web_search and (dated := title_date(page)):
+            if (plan_query(query).wants_dates or self.web_discoverer.is_release(page.url)) and used_web_search and (dated := title_date(page)):
                 slim["why"] = "First release announcement." if dated[1] in page.title else f"Released {dated[1]}."
                 slim["date"] = _normalize_iso_date(extract_date(dated[1])) or slim["date"]
             if page.url in exact:
@@ -738,7 +828,7 @@ class LedgerEngine:
             if results:
                 slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
             results.append(slim)
-        if used_web_search and self.web_discoverer.keeps_order(query):
+        if used_web_search and self.web_discoverer.keeps_order(query, role):
             shown = {normalize_url(r["url"]) for r in results}
             for u in seeds:
                 if normalize_url(u) not in shown and normalize_url(u) not in failed_urls:
@@ -747,7 +837,7 @@ class LedgerEngine:
         payload = {
             "contract": CONTRACT,
             "results": results,
-            "warnings": _slim_warnings([w for w in warnings if w.kind not in ("pages_skipped", "hidden_removed")] if results else warnings),
+            "warnings": _slim_warnings([w for w in warnings if w.kind not in ("pages_skipped", "hidden_removed") and not (used_web_search and w.kind == "login_required")] if results else warnings),
         }
         payload = cap_find_response(payload, self.settings.find_max_bytes)
 

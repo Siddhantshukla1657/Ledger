@@ -244,7 +244,8 @@ def _extract_table_grid(
 
             for cs in range(colspan):
                 # For data rows (after header), only fill the first cell of a colspan so numbers don't duplicate
-                cell_val = val if (cs == 0 or is_hdr or r_idx < 3) else ""
+                # ("2023" spans its "$" column and its figure column, however far down the heading line is.)
+                cell_val = val if (cs == 0 or is_hdr or r_idx < 3 or (val and _is_period_cell(val))) else ""
                 row_vals.append(cell_val)
                 for rs in range(1, rowspan):
                     pending[(r_idx + rs, c_idx + cs)] = val
@@ -358,6 +359,36 @@ def _extract_table_grid(
     return headers, row_texts
 
 
+_WIKI_NOISE = (
+    "navbox", "navbox-styles", "reflist", "mw-references-wrap", "references", "refbegin", "metadata", "sistersitebox", "mw-editsection",
+    "noprint", "mw-jump-link", "shortdescription", "portalbox", "side-box", "authority-control", "catlinks", "mw-empty-elt", "hatnote",
+)
+
+
+def _wiki_article(root: lxml_html.HtmlElement) -> lxml_html.HtmlElement:
+    """Title and article text only.
+
+    Around the article sit up to 300 language links, tools, reference lists and
+    navigation boxes. They hide the infobox and win on stray words.
+    """
+    article = next(iter(root.xpath(".//*[contains(concat(' ', normalize-space(@class), ' '), ' mw-parser-output ')]")), None)
+    if article is None or len(article.text_content()) < 200:
+        return root
+    noise = " or ".join(f"contains(concat(' ', normalize-space(@class), ' '), ' {c} ')" for c in _WIKI_NOISE)
+    for el in article.xpath(f".//*[{noise}]"):
+        parent = el.getparent()
+        if parent is not None:
+            el.drop_tree()
+    out = lxml_html.Element("div")
+    heading = next(iter(root.xpath(".//h1")), None)
+    if heading is not None:
+        h = lxml_html.Element("h1")
+        h.text = heading.text_content()
+        out.append(h)
+    out.append(article)
+    return out
+
+
 def extract_page(
     url: str,
     final_url: str,
@@ -412,6 +443,8 @@ def extract_page(
 
     body = tree.find(".//body")
     root = body if body is not None else tree
+    if (urlparse(final_url).hostname or "").endswith("wikipedia.org"):
+        root = _wiki_article(root)
 
     blocks: list[Block] = []
     all_outbound: list[LinkRef] = []
@@ -602,8 +635,10 @@ def extract_page(
                 shown_headers = [h for h in headers if h]
                 note = ""
                 for prev_b in reversed(blocks[-4:]):
-                    if len(prev_b.text) <= 160 and re.search(r"\bin\s+(?:millions|thousands|billions)\b", prev_b.text, re.I):
-                        note = prev_b.text
+                    # The unit alone: the line above may be the last row of another table, figures included.
+                    unit = re.search(r"\(?[^()|:]{0,40}\bin\s+(?:millions|thousands|billions)\b[^()|:]{0,70}\)?", prev_b.text, re.I)
+                    if unit and len(prev_b.text) <= 160 and not re.search(r"\d", unit.group(0)):
+                        note = unit.group(0).strip()
                         break
                 for row_text, tr_el, row_cells in row_items:
                     add_block(

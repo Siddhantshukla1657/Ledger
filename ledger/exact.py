@@ -17,6 +17,7 @@ from .query import QueryPlan, plan_query
 from .rank import stem, tokenize
 
 _NUM_RE = re.compile(r"\d")
+_DAY_RE = re.compile(r"(?<!\d)(?!(?:1[6-9]|20)\d\d(?!\d))\d")  # any number that is not a bare year
 _GENERIC = {
     stem(w) for w in (
         "total", "assets", "liabilities", "equity", "net", "other", "number", "country", "year", "population", "state", "medals", "medal",
@@ -127,6 +128,7 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     neg = set(_stems(plan.negated)) - q_set
     proper = {stem(t.lower()) for t in re.findall(r"(?<![.?!]\s)(?<!^)\b[A-ZÀ-Þ][\w’'-]{2,}", plan.core) for t in tokenize(t)}
     tables: dict[int, list[tuple[Block, tuple[int, int], int, int]]] = {}
+    weak: dict[int, list[tuple[Block, tuple[int, int], int, int]]] = {}
     for b in page.blocks:
         if b.table_id < 0 or b.unverified_notice:
             continue
@@ -141,6 +143,8 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
             if len(set(lab) - _GENERIC) == 0 and len(lab) < 2:
                 continue
             if len(lab) == 1 and not plan.statement and lab[0] not in proper:
+                if len(lab[0]) >= 3 and (w := _window(lab, q)) and any(_NUM_RE.search(c) for i, c in enumerate(b.cells) if i != col):
+                    weak.setdefault(b.table_id, []).append((b, w, 1, col))
                 continue
             w = _window(lab, q)
             if w and (best is None or w[1] - w[0] > best[2]):
@@ -148,7 +152,10 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
         if best and any(_NUM_RE.search(c) for i, c in enumerate(shown.cells) if i != best[3]):
             tables.setdefault(b.table_id, []).append(best)
     found: ExactRows | None = None
-    for rows in tables.values():
+    for tid, rows in tables.items():
+        # "real and double precision": a plain word counts as a row name beside another row name.
+        ends = {e for r in rows for e in r[1]}
+        rows += [r for r in weak.get(tid, []) if set(r[1]) & ends]
         rows.sort(key=lambda r: -r[2])
         kept: list[tuple[Block, tuple[int, int], int, int]] = []
         for r in rows:
@@ -177,10 +184,54 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
             # The statement itself is a long table; a note repeating one figure is short.
             score += min(3.0, sum(1 for b in page.blocks if b.table_id == first.table_id) / 10)
         cols = _pick_columns(first, kept[0][3], plan, q_set)
-        score += 1.0 if cols else 0.0
+        if len(kept) > 1 and not plan.statement and len([h for h in first.col_headers if h]) <= 4:
+            cols = []  # several rows of a small table: the other column may be the code asked for
+        score += 2.5 if cols else 0.0
+        if not plan.statement:
+            # A group table repeats a team with its group-stage figures only.
+            if re.search(r"\bgroup\b", name, re.I) and "group" not in q_set:
+                score -= 2.5
+            if re.search(r"\b(?:overall|final|ranking|standings)\b", name, re.I) and re.search(r"\b(?:overall|final|standings|rankings?|full|tournament|all)\b", plan.raw, re.I):
+                score += 1.0
+        if plan.statement and not cols and len(asked := _dates(plan.core)) == 1:
+            # No year above the columns: statements print the reporting year first.
+            year = next(iter(asked))[:4]
+            nums = [i for i, c in enumerate(first.cells) if c and i != kept[0][3] and _NUM_RE.search(c)]
+            if len(nums) > 1 and not any(_YEAR_RE.search(h) for h in first.col_headers) and year in f"{page.url} {page.title} {page.date}":
+                cols = nums[:1]
         if found is None or score > found.score:
             found = ExactRows([r[0] for r in kept], cols, score, len(kept), on_statement)
     return found
+
+
+def _plain_cell(c: str) -> str:
+    return re.sub(r"\s*(?:\[[A-Za-z0-9]{1,3}\]|[*†‡§])+\s*$", "", c).strip()
+
+
+def table_lines(blocks: list[Block], cols: list[int] | None = None, names: dict[int, str] | None = None) -> list[str]:
+    """Header once, then each row's own cells side by side, as printed in the table.
+
+    Repeating the header inside every cell separates figures that belong together.
+    """
+    first = blocks[0]
+    width = max(len(b.cells) for b in blocks)
+    shown = [i for i in range(width) if any(i < len(b.cells) and b.cells[i] for b in blocks)]
+    if cols:
+        label_i = next((i for i, c in enumerate(first.cells) if c and i not in cols and re.search(r"[A-Za-z]{2}", c)), None)
+        shown = [i for i in shown if i in cols or i == label_i]
+    heads = [re.sub(r",(?=\d{4}\b)", ", ", first.col_headers[i]).strip() if i < len(first.col_headers) else "" for i in shown]
+    titled = any(heads)
+    if titled and not heads[0]:
+        heads[0] = "Item"  # an unnamed first column still needs its place, or every heading shifts
+    lines = [" | ".join(h or "-" for h in heads)] if titled else []
+    for b in blocks:
+        cells = [_plain_cell(b.cells[i]) if i < len(b.cells) else "" for i in shown]
+        if names and b.position in names:
+            k = next((j for j, c in enumerate(cells) if re.search(r"[A-Za-z]{2}", c)), 0)
+            cells[k] = names[b.position]
+        empty = "" if not titled else "-"
+        lines.append(" | ".join(c or empty for c in cells) if titled else " | ".join(c for c in cells if c))
+    return [ln for ln in lines if ln.strip(" |-")]
 
 
 def _row_text(b: Block, cols: list[int]) -> str:
@@ -191,8 +242,10 @@ def _row_text(b: Block, cols: list[int]) -> str:
         if not c or i == label_i or (cols and i not in cols):
             continue
         h = re.sub(r",(?=\d{4}\b)", ", ", b.col_headers[i]) if i < len(b.col_headers) else ""
-        parts.append(f"{h}: {c}" if h else c)
-    return f"{label} — {'; '.join(parts)}"
+        # The figure follows the row name directly. A date in between ("Goodwill - June 30, 2023: 67,886")
+        # puts another number first, and a reader looking for the figure can take the 30.
+        parts.append(f"{c} ({h})" if h and _DAY_RE.search(h) else f"{h}: {c}" if h else c)
+    return f"{_plain_cell(label)} — {'; '.join(parts)}"
 
 
 def render_rows(page: PageRecord, blocks: list[Block], cols: list[int]) -> str:
@@ -202,17 +255,26 @@ def render_rows(page: PageRecord, blocks: list[Block], cols: list[int]) -> str:
         if x and x not in where:
             where.append(x)
     rows = []
+    names: dict[int, str] = {}
     for b in blocks:
         text = _row_text(b, cols)
         if re.match(r"total\s+—", text, re.I):
             group = next((x for x in reversed(page.blocks[: b.position]) if x.table_id == b.table_id and not any(_NUM_RE.search(c) for c in x.cells)), None)
             if group is not None:
-                text = f"{re.split(r'[,:(]', group.text)[0].split(': ')[-1].strip()} — {text}"
+                label = next((c for c in group.cells if c), group.text)
+                names[b.position] = re.split(r"[,:(]", label)[0].strip()
+                text = f"{names[b.position]} — {text}"
         rows.append(text)
     unit = next((h for h in first.col_headers if re.search(r"million|thousand|billion", h, re.I)), "") or first.unit_note
     if unit and unit not in " ".join(where):
         where.append(unit)
-    return " · ".join(where) + "\n" + "\n".join(rows)
+    lines = rows
+    if len(blocks) > 1 or len(cols) != 1:
+        same = len({b.table_id for b in blocks}) == 1
+        grid = table_lines(blocks, cols, names) if same else []
+        if grid:
+            lines = grid
+    return " · ".join(where) + "\n" + "\n".join(lines)
 
 
 def open_rows(page: PageRecord, slice_id: str) -> tuple[list[Block], str] | None:

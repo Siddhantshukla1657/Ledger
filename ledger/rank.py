@@ -380,6 +380,11 @@ def _page_test_evidence(page: PageRecord, query: str = "", options: set[str] | N
     return min(6.0, max(0.2, 0.7 + found - against))
 
 
+# "This guidance page is not updated after each change. The register is." - believe it.
+_SELF_STALE_RE = re.compile(
+    r"\b(?:this|the)\s+(?:\w+\s+){0,2}(?:page|guide|guidance|summary|article|note)\s+(?:is|was|has|may|might)\s+(?:not|no\s+longer|be\s+out|out\s+of)\b[^.]{0,60}\b(?:updated|current|maintained|date|revised)\b", re.I)
+
+
 def _is_hub(page: PageRecord) -> bool:
     """Home and index pages mention every topic but settle none."""
     total = sum(len(b.text) for b in page.blocks) or 1
@@ -388,6 +393,57 @@ def _is_hub(page: PageRecord) -> bool:
 
 
 _ROLE_FILLER = {"large", "small", "local", "official", "setting", "up", "open", "air", "new", "senior", "junior", "person", "team", "manager"}
+
+
+_TOPIC_NOISE = {"what", "who", "how", "define", "definition", "meaning", "explain", "mean", "means", "does", "do", "can", "should", "we", "i", "you", "about", "find", "tell", "me"}
+
+
+def _topic(query: str) -> list[str]:
+    return [t for t in tokenize(plan_query(query).core) if t not in _TOPIC_NOISE]
+
+
+def role_searches(query: str, role: str | None) -> list[str]:
+    """Extra site searches: the topic with the reader's role, and with the words such a reader uses.
+
+    A search box ranks by words, so "what is X" returns general pages and never
+    shows the page written for this reader.
+    """
+    topic = _topic(query)
+    if not role or role == "anonymous" or not 1 <= len(topic) <= 6 or role.lower().strip() in _ROLE_KEYWORDS:
+        return []
+    own = [w for w in tokenize(role) if w not in _ROLE_FILLER and w not in topic]
+    name = " ".join(topic)
+    out = [f"{name} {' '.join(own)}"] if own else []
+    # Search boxes differ: some need every word, some rank by any. Ask in single words too,
+    # including words such a page would use without naming the role.
+    out += [f"{name} {w}" for w in own[:3]]
+    near = Counter(syn for w in own for syn in _CUSTOM_ROLE_SYNONYMS.get(w, set()) if syn not in topic and syn not in own)
+    out += [f"{name} {w}" for w, _ in sorted(near.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
+    return list(dict.fromkeys(out))[:7]
+
+
+def sibling_urls(url: str, upto: int = 10) -> list[str]:
+    """Other parts of a numbered series: /7158428_5 -> /7158428_1 ... /7158428_10."""
+    m = re.fullmatch(r"(.*/[\w-]*?\d[_-])(\d{1,2})(/?)", url)
+    if not m or "?" in url:
+        return []
+    return [f"{m.group(1)}{i}{m.group(3)}" for i in range(1, upto + 1) if i != int(m.group(2))]
+
+
+def on_topic_pages(query: str, pages: list[PageRecord]) -> list[PageRecord]:
+    """For a short topic ("mobile kitchen"), drop pages that never use the phrase, if others do.
+
+    One matching word is not the topic: "Mobile, Alabama" or "kitchen scale".
+    """
+    topic = [stem(t) for t in _topic(query)]
+    if not 2 <= len(topic) <= 4:
+        return pages
+    keep = []
+    for p in pages:
+        toks = [stem(t) for t in tokenize(" ".join([p.title or "", *(b.text for b in p.blocks[:400])]))]
+        if any(toks[i : i + len(topic)] == topic for i in range(len(toks) - len(topic) + 1)):
+            keep.append(p)
+    return keep or pages
 
 
 def _role_terms(role: str, topic: str = "") -> dict[str, float]:
@@ -578,6 +634,8 @@ def score_blocks(
                 pm *= 0.15 + 3.0 * affinity[page.url] ** 2
             if plan.wants_test and len(pages) > 1:
                 pm *= _page_test_evidence(page, plan.core, options) * topical.get(page.url, 1.0)
+            if _SELF_STALE_RE.search(" ".join(b.text for b in page.blocks[:60])):
+                pm *= 0.3
             if plan.statement:
                 name = f"{page.title} {' '.join(page.blocks[0].table_headers) if page.blocks else ''}".lower()
                 if any(w in name for w in ("balance sheet", "financial position", "financial condition")) and (

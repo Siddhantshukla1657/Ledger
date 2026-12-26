@@ -23,7 +23,7 @@ def app_with(web, wiki=None, **kw):
 
     async def get(url, **_):
         calls.append(url)
-        if "w/api.php" in url:
+        if "wikipedia.org/w/api.php" in url and "srsearch=" in url:
             term = parse_qs(urlparse(url).query)["srsearch"][0]
             body = json.dumps({"query": {"search": [{"title": t} for t in (wiki or {}).get(term, [])]}})
             return FetchResult(url, url, 200, "application/json", body)

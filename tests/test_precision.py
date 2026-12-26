@@ -23,13 +23,13 @@ STATEMENT = ("<html><body><p>CONSOLIDATED BALANCE SHEETS</p><p>(in millions)</p>
 
 def test_only_the_asked_row_and_date():
     q = "Per Acme Corporation's FY2023 Form 10-K Consolidated Balance Sheets, what were Acme's total assets as of September 30, 2023? Answer in millions of dollars."
-    assert lines(STATEMENT, q) == ["Total assets — September 30, 2023: 352,583"]
+    assert lines(STATEMENT, q) == ["Total assets — 352,583 (September 30, 2023)"]
 
 
 def test_two_rows_two_dates_nothing_else():
     q = "From the Consolidated Balance Sheets in Acme Corporation FY2023 Form 10-K, give Inventories and Total current assets as of September 30, 2023 and September 30, 2022 (in millions of dollars)."
-    assert lines(STATEMENT, q) == ["Inventories — September 30, 2023: 6,331; September 30, 2022: 4,946",
-                                   "Total current assets — September 30, 2023: 143,566; September 30, 2022: 135,405"]
+    assert lines(STATEMENT, q) == ["(in millions) | September 30, 2023 | September 30, 2022", "Inventories | 6,331 | 4,946",
+                                   "Total current assets | 143,566 | 135,405"]
 
 
 def test_census_columns():

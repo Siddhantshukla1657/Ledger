@@ -28,7 +28,7 @@ _WANTS_DATE_RE = re.compile(r"\b(?:when|what\s+dates?|which\s+dates?|both\s+date
 _STATEMENT_RE = re.compile(
     r"\b(balance\s+sheets?|statements?\s+of\s+(?:financial\s+position|operations|income|cash\s+flows)|income\s+statements?)\b", re.I
 )
-_TABLE_RE = re.compile(r"\b(?:tables?|columns?|rows?|standings|rankings|10-?K|annual\s+report)\b", re.I)
+_TABLE_RE = re.compile(r"\b(?:tables?|columns?|rows?|standings|rankings|10-?K|annual\s+report|registry|MIBenum|storage\s+sizes?|census|medals?|by\s+(?:province|state|country|nation)|goals\s+(?:for|against))\b", re.I)
 _TEST_RE = re.compile(r"\b(?:real\s+tests?|tested|benchmark(?:ed|s)?|measured|measurements?|evidence|proof)\b", re.I)
 _FILING_WORDS_RE = re.compile(
     r"\b(?:per|from|form|10-?[kq]|annual\s+reports?|fiscal\s+year|fy\s*\d{2,4}|inc|corp|corporation|company|co|consolidated)\b\.?", re.I

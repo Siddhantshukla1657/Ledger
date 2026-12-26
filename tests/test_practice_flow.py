@@ -145,7 +145,7 @@ def test_two_countries_two_medals():
     c = wiki_app({"2004 Summer Olympics medal table": medal(many[:5] + [("Japan", 16, 9, 12)] + many[5:20] + [("Spain", 3, 11, 6)] + many[20:])},
                  search={"Athens": ["2004 Summer Olympics medal table"]})
     seen, _ = play(c, "Using the overall Athens 2004 Summer Olympics medal table, give the silver and bronze medal counts for Japan and for Spain. Label each count with its country and medal color.")
-    assert seen[0][1].splitlines()[1:] == ["Japan — Silver: 9; Bronze: 12", "Spain — Silver: 11; Bronze: 6"]
+    assert seen[0][1].splitlines()[1:] == ["Nation | Silver | Bronze", "Japan | 9 | 12", "Spain | 11 | 6"]
 
 
 def test_world_cup_final_standings_found_by_title():
@@ -235,7 +235,7 @@ def test_real_boeing_statement_layout():
          "as of December 31, 2018? Answer in millions of dollars.")
     out = build_outline(page, q, lambda p, b: b.text)
     text = open_evidence(page, out[0]["slice_id"], q)[1]
-    assert text.splitlines()[1:] == ["Property, plant and equipment, net — Dec. 31, 2018: 12,645"]
+    assert text.splitlines()[1:] == ["Property, plant and equipment, net — 12,645 (Dec. 31, 2018)"]
     assert "Definition" not in text
 
 
