@@ -12,7 +12,7 @@ from lxml import html as lxml_html
 from .config import Settings
 from .fresh import extract_date, extract_version, is_deprecated_text, is_future_date
 from .models import Block, LinkRef, PageRecord
-from .safety import detect_command_like_text, sanitize_tree
+from .safety import detect_command_like_text, sanitize_tree, strip_invisible_unicode
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
@@ -21,10 +21,27 @@ _ALIAS_RE = re.compile(
     re.IGNORECASE,
 )
 _NAME_RE = re.compile(r"\b(?:Team|Project|Service|Plan|Tier|Product|API)\s+[A-Z0-9][A-Za-z0-9_-]{0,24}\b")
+_UNOFFICIAL_MARKERS = (
+    "unofficial", "rumor", "rumour", "mirror", "blog-spam", "spam", "seo",
+    "forum", "forums", "community-guess", "guess", "reviews", "review",
+    "comments", "thread", "threads", "reddit", "ugc", "affiliate",
+    "sponsored", "promo", "coupon", "listicle", "roundup", "top-10",
+    "top10", "best-of", "blog/", "/blog", "wordpress", "medium.com",
+    "guest-post", "advertorial", "comparison-site",
+)
+_OFFICIAL_MARKERS = (
+    "/docs", "/doc/", "/changelog", "/release", "/official", "/pricing",
+    "/api", "/reference", "/spec", "/policy", "/policies", "/legal",
+    "/terms", "/security", "/status", "/bulletin", "/advisory", "/notice",
+    "/gov", ".gov", ".edu", "/manual", "/handbook", "/guide", "/kb/",
+    "/help/", "/support/", "/faq", "/ferry", "/teams", "/schedule",
+)
+_JSONLD_DATE_RE = re.compile(r'"date(?:Modified|Published)"\s*:\s*"([^"]+)"', re.IGNORECASE)
 
 
 def normalize_text(text: str) -> str:
-    return _WHITESPACE_RE.sub(" ", text or "").strip()
+    cleaned, _ = strip_invisible_unicode(text or "")
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
 def compute_slice_id(
@@ -97,16 +114,23 @@ def _extract_names_and_aliases(text: str, links: list[LinkRef], heading_path: li
 
 
 def _is_official_page(url: str, tree: lxml_html.HtmlElement, title: str) -> bool:
-    meta_auth = " ".join(tree.xpath("//meta[@name='ledger-authority']/@content")).lower()
+    meta_auth = " ".join(tree.xpath("//meta[@name='ledger-authority']/@content")).lower().strip()
     if meta_auth in ("official", "primary", "authoritative"):
         return True
-    if meta_auth in ("unofficial", "spam", "mirror", "third-party", "blog"):
+    if meta_auth in ("unofficial", "spam", "mirror", "third-party", "blog", "ugc", "forum", "review"):
+        return False
+    robots = " ".join(tree.xpath("//meta[@name='robots']/@content")).lower()
+    if "noindex" in robots and "nofollow" in robots:
         return False
     low = f"{url} {title}".lower()
-    if any(k in low for k in ("unofficial", "rumor", "mirror", "blog-spam", "forum", "community-guess")):
+    if any(k in low for k in _UNOFFICIAL_MARKERS):
         return False
-    if any(k in low for k in ("/docs", "/changelog", "/release", "/official", "/pricing", "/api", "/reference")):
+    if any(k in low for k in _OFFICIAL_MARKERS):
         return True
+    # Check for review/comment/forum title patterns
+    title_low = (title or "").lower()
+    if re.search(r"\b(?:top\s+\d+|best\s+\d+|reviews?|user\s+comments?|forum|discussion|rumors?|sponsored|affiliate)\b", title_low):
+        return False
     return True
 
 
@@ -214,15 +238,20 @@ def extract_page(
     # Page-level metadata
     meta_date = " ".join(
         tree.xpath(
-            "//meta[@name='date' or @name='last-modified' or @property='article:modified_time' or @name='updated']/@content"
+            "//meta["
+            "@name='date' or @name='last-modified' or @property='article:modified_time' "
+            "or @property='article:published_time' or @name='updated' or @name='pubdate' "
+            "or @name='publish-date' or @name='dc.date' or @itemprop='dateModified' or @itemprop='datePublished'"
+            "]/@content"
         )
     )
     meta_version = " ".join(
         tree.xpath("//meta[@name='version' or @name='doc-version' or @name='ledger-version']/@content")
     )
     time_text = " ".join(t.get("datetime") or t.text_content() for t in tree.xpath("//time"))
+    jsonld_dates = " ".join(_JSONLD_DATE_RE.findall(raw_html or ""))
 
-    page_date = extract_date(meta_date) or extract_date(time_text)
+    page_date = extract_date(meta_date) or extract_date(jsonld_dates) or extract_date(time_text)
     page_version = extract_version(meta_version) or extract_version(title)
     is_official = _is_official_page(final_url, tree, title)
 

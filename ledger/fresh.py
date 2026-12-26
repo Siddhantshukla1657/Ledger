@@ -8,6 +8,7 @@ from datetime import date, datetime
 from .models import Block, WarningItem
 
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_SLASH_DATE_RE = re.compile(r"\b(20\d{2})/(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])\b")
 _MONTH_MAP = {
     "jan": 1, "january": 1,
     "feb": 2, "february": 2,
@@ -30,15 +31,20 @@ _DMY_DATE_RE = re.compile(
     r"\b(\d{1,2})\s+(" + "|".join(_MONTH_MAP.keys()) + r")\s+(20\d{2})\b",
     re.IGNORECASE,
 )
+_MONTH_YEAR_RE = re.compile(
+    r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_YEAR_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])\b")
 _VERSION_RE = re.compile(r"\b(?:version\s*|v)(\d+(?:\.\d+){0,2})\b", re.IGNORECASE)
 _DEPRECATED_RE = re.compile(
-    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|suspended|suspension|revoked|withdrawn)\b",
+    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|no longer available|archived|retired|discontinued|end[- ]of[- ]life|eol|suspended|suspension|revoked|withdrawn|prior version|old version|previous version)\b",
     re.I,
 )
-_AMENDED_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective)\b", re.I)
+_AMENDED_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective|effective\s+immediately)\b", re.I)
 
 _KEY_VALUE_RE = re.compile(
-    r"\b(limit|quota|rate limit|price|cost|seats?|timeout|retries|max|fare|schedule|plan|window|size)\b[^0-9]{0,20}(\$?\d+(?:[.,]\d+)?)",
+    r"\b(limit|quota|rate limit|price|cost|fee|fine|penalty|seats?|users?|timeout|retries|max|minimum|min|maximum|fare|schedule|plan|window|size|storage|bandwidth|deadline|days?|hours?|minutes?|seconds?|version|uptime|sla|discount|rate|cap|threshold)\b[^0-9]{0,24}(\$?\d+(?:[.,]\d+)?)",
     re.IGNORECASE,
 )
 
@@ -49,6 +55,11 @@ def extract_date(text: str) -> str | None:
     m = _ISO_DATE_RE.search(text)
     if m:
         return m.group(0)
+    m = _SLASH_DATE_RE.search(text)
+    if m:
+        yr, mon, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= day <= 31:
+            return f"{yr:04d}-{mon:02d}-{day:02d}"
     m = _LONG_DATE_RE.search(text)
     if m:
         mon = _MONTH_MAP[m.group(1).lower()]
@@ -63,6 +74,14 @@ def extract_date(text: str) -> str | None:
         yr = int(m.group(3))
         if 1 <= day <= 31:
             return f"{yr:04d}-{mon:02d}-{day:02d}"
+    m = _MONTH_YEAR_RE.search(text)
+    if m:
+        mon = _MONTH_MAP[m.group(1).lower()]
+        yr = int(m.group(2))
+        return f"{yr:04d}-{mon:02d}-01"
+    m = _YEAR_MONTH_RE.search(text)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-01"
     return None
 
 

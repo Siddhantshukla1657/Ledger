@@ -78,6 +78,7 @@ class DiscoveryFrontier:
     def __init__(self, settings: Settings, fetcher: Fetcher) -> None:
         self.settings = settings
         self.fetcher = fetcher
+        self._sitemap_cache: dict[tuple[str, str, str], list[str]] = {}
 
     async def seed_queue(
         self,
@@ -114,6 +115,12 @@ class DiscoveryFrontier:
             if origin in checked_origins or deadline.expired():
                 continue
             checked_origins.add(origin)
+            acct_key = account.cache_key() if (account and account.has_auth()) else ""
+            cache_key = (origin, role, acct_key)
+            if cache_key in self._sitemap_cache:
+                for found_url in self._sitemap_cache[cache_key]:
+                    push(found_url, 1, found_url)
+                continue
 
             # Check robots.txt for sitemap hints (best-effort)
             sitemap_candidates = [f"{origin}/sitemap.xml"]
@@ -125,6 +132,7 @@ class DiscoveryFrontier:
                     sitemap_candidates.extend(extract_sitemap_hints(robots.body, origin))
 
             seen_sitemaps: set[str] = set()
+            discovered_urls: list[str] = []
             for sm_url in sitemap_candidates:
                 if deadline.remaining() < 0.8 or sm_url in seen_sitemaps:
                     continue
@@ -132,6 +140,8 @@ class DiscoveryFrontier:
                 sm = await self.fetcher.get(sm_url, role=role, deadline=deadline, allow_js=False, account=account)
                 if sm.status_code == 200 and sm.body:
                     for found_url in parse_sitemap_xml(sm.body, origin):
+                        discovered_urls.append(found_url)
                         push(found_url, 1, found_url)
+            self._sitemap_cache[cache_key] = discovered_urls
 
         return heap, seen

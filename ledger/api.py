@@ -197,44 +197,63 @@ class LedgerEngine:
             login_warn_urls: set[str] = set()
 
             while heap and fetched_count < self.settings.max_pages and deadline.remaining() > 0.4:
-                _, _, cur_url, depth = heapq.heappop(heap)
-                existing = role_idx.get(cur_url)
-                if existing is not None:
-                    page = existing
-                    skip_warn = None
-                else:
-                    page, skip_warn = await self._fetch_and_index(cur_url, role, index_role, deadline, account=acct)
-                fetched_count += 1
-                if skip_warn is not None:
-                    if skip_warn.kind == "login_required":
-                        if cur_url not in login_warn_urls:
-                            login_warn_urls.add(cur_url)
-                            warnings.append(skip_warn)
-                    else:
-                        skipped_count += 1
-                    continue
-                assert page is not None
-                dropped_total += page.dropped_hidden_count
-                for r in page.dropped_reasons:
-                    if r not in dropped_reasons:
-                        dropped_reasons.append(r)
+                batch: list[tuple[str, int, PageRecord | None]] = []
+                while heap and len(batch) < 5 and (fetched_count + len(batch)) < self.settings.max_pages:
+                    _, _, cur_url, depth = heapq.heappop(heap)
+                    existing = role_idx.get(cur_url)
+                    batch.append((cur_url, depth, existing))
 
-                if depth < self.settings.max_depth:
-                    for lk in page.outbound_links:
-                        if lk.off_origin:
-                            continue
-                        norm_lk = normalize_url(lk.url)
-                        if norm_lk in seen:
-                            continue
-                        lk_origin = _origin_of(norm_lk)
-                        if request_origins and lk_origin not in request_origins:
-                            continue
-                        if not self.settings.is_origin_allowed(norm_lk):
-                            continue
-                        seen.add(norm_lk)
-                        prio = link_priority(norm_lk, lk.name, q_tokens)
-                        heapq.heappush(heap, (prio, seq, norm_lk, depth + 1))
-                        seq += 1
+                to_fetch = [(cur_url, depth) for cur_url, depth, existing in batch if existing is None]
+                fetched_map: dict[str, tuple[PageRecord | None, WarningItem | None]] = {}
+                if to_fetch:
+                    fetch_results = await asyncio.gather(
+                        *(
+                            self._fetch_and_index(cur_url, role, index_role, deadline, account=acct)
+                            for cur_url, _ in to_fetch
+                        ),
+                        return_exceptions=False,
+                    )
+                    for (cur_url, _), pair in zip(to_fetch, fetch_results):
+                        fetched_map[cur_url] = pair
+
+                for cur_url, depth, existing in batch:
+                    if existing is not None:
+                        page, skip_warn = existing, None
+                    else:
+                        page, skip_warn = fetched_map.get(cur_url, (None, None))
+                    fetched_count += 1
+                    if skip_warn is not None:
+                        if skip_warn.kind == "login_required":
+                            if cur_url not in login_warn_urls:
+                                login_warn_urls.add(cur_url)
+                                warnings.append(skip_warn)
+                        else:
+                            skipped_count += 1
+                        continue
+                    if page is None:
+                        skipped_count += 1
+                        continue
+                    dropped_total += page.dropped_hidden_count
+                    for r in page.dropped_reasons:
+                        if r not in dropped_reasons:
+                            dropped_reasons.append(r)
+
+                    if depth < self.settings.max_depth:
+                        for lk in page.outbound_links:
+                            if lk.off_origin:
+                                continue
+                            norm_lk = normalize_url(lk.url)
+                            if norm_lk in seen:
+                                continue
+                            lk_origin = _origin_of(norm_lk)
+                            if request_origins and lk_origin not in request_origins:
+                                continue
+                            if not self.settings.is_origin_allowed(norm_lk):
+                                continue
+                            seen.add(norm_lk)
+                            prio = link_priority(norm_lk, lk.name, q_tokens)
+                            heapq.heappush(heap, (prio, seq, norm_lk, depth + 1))
+                            seq += 1
 
             if skipped_count > 0:
                 warnings.append(
@@ -246,6 +265,8 @@ class LedgerEngine:
 
         role_idx.refresh_inbound_counts()
         pages = role_idx.all_pages()
+        if request_origins:
+            pages = [p for p in pages if _origin_of(p.url) in request_origins]
 
         # Analyze freshness across all candidate blocks in this role index
         all_blocks = [b for p in pages for b in p.blocks]
@@ -401,13 +422,18 @@ class LedgerEngine:
 
         warnings.extend(page.warnings)
         blocks = list(page.blocks)
-        # If query is supplied, highlight best-matching blocks at the top while keeping outline order info
+        # If query is supplied, rank best-matching blocks first while preserving original position metadata
         if req.query and req.query.strip():
             scored_map = {
-                blk.slice_id: sc for blk, _, sc in score_blocks(req.query, [page])
+                blk.slice_id: sc for blk, _, sc in score_blocks(req.query, [page], role=page.role)
             }
+            ranked_blocks = sorted(
+                blocks,
+                key=lambda blk: (scored_map.get(blk.slice_id, 0.0), -blk.position),
+                reverse=True,
+            )
             outline = []
-            for blk in blocks[: self.settings.max_outline_items]:
+            for blk in ranked_blocks[: self.settings.max_outline_items]:
                 item = blk.to_outline_item()
                 item["relevance"] = round(scored_map.get(blk.slice_id, 0.0), 4)
                 outline.append(item)

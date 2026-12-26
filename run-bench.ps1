@@ -7,7 +7,7 @@
 .EXAMPLE
     .\run-bench.ps1 -Seed 99
 .EXAMPLE
-    .\run-bench.ps1 -Mode practice -Name "Siddhant" -TeamName "quantyx" -Email "you@example.com" -EngineName "Ledger"
+    .\run-bench.ps1 -Mode practice -Name "Your Name" -TeamName "your-team" -Email "you@example.com" -EngineName "Ledger"
 #>
 param(
     [ValidateSet("check", "practice", "final")]

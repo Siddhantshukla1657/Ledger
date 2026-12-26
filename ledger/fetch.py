@@ -112,6 +112,11 @@ def _detect_login_wall(status_code: int, initial_url: str, final_url: str, html:
     return False
 
 
+def _sanitize_header_value(val: str, max_len: int = 128) -> str:
+    cleaned = "".join(ch for ch in (val or "") if 32 <= ord(ch) <= 126).strip()
+    return cleaned[:max_len]
+
+
 def normalize_role(role: str | None) -> str:
     if not role or not str(role).strip():
         return "anonymous"
@@ -330,7 +335,9 @@ class Fetcher:
             headers: dict[str, str] = {}
             # Never send a role's credentials/header/cookie to another origin
             if role != "anonymous" and cur_origin == origin_key:
-                headers[self.settings.role_header] = role
+                safe_role = _sanitize_header_value(role)
+                if safe_role:
+                    headers[self.settings.role_header] = safe_role
             if account and account.has_auth() and cur_origin == auth_origin:
                 sess = self._session_cookies.get((auth_origin, acct_key), {})
                 cookie_hdr = _merge_cookie_header(account.cookie, sess)
@@ -440,7 +447,8 @@ class Fetcher:
         ctx_key = (role, acct_key)
         ctx = self._contexts.get(ctx_key)
         if ctx is None:
-            extra = {self.settings.role_header: role} if role != "anonymous" else {}
+            safe_role = _sanitize_header_value(role)
+            extra = {self.settings.role_header: safe_role} if (role != "anonymous" and safe_role) else {}
             ctx = await browser.new_context(extra_http_headers=extra, java_script_enabled=True)
             self._contexts[ctx_key] = ctx
         if account and account.has_auth() and auth_origin:

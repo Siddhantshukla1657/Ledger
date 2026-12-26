@@ -127,7 +127,9 @@ class Block:
     def search_text(self) -> str:
         # Headings already contain their title in `text`; don't double-count via heading_path.
         hp = "" if self.block_type == "heading" else " ".join(self.heading_path)
+        title_ctx = self.title if (self.block_type != "heading" and self.title and self.title not in hp) else ""
         parts = [
+            title_ctx,
             hp,
             " ".join(self.table_headers),
             self.text,

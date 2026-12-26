@@ -11,51 +11,93 @@ from .models import WarningItem
 
 _DROP_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "head"}
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_UNICODE_TAG_RE = re.compile(r"[\U000e0000-\U000e007f]")
+
 _STYLE_HIDDEN_RE = re.compile(
-    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$))",
+    r"(?:"
+    r"display\s*:\s*none"
+    r"|visibility\s*:\s*hidden"
+    r"|opacity\s*:\s*0(?:\.0\d*)?(?:\s*;|\s*$|\s*!)"
+    r"|clip\s*:\s*rect\(\s*0[a-z%]*\s*,\s*0[a-z%]*\s*,\s*0[a-z%]*\s*,\s*0[a-z%]*\s*\)"
+    r"|clip-path\s*:\s*inset\(\s*(?:50|9\d|100)%\s*\)"
+    r"|transform\s*:\s*scale\(\s*0(?:\.0+)?\s*\)"
+    r"|transform\s*:\s*translate[xy]?\(\s*-\s*\d{3,}"
+    r")",
     re.IGNORECASE,
 )
-_TINY_FONT_RE = re.compile(r"font-size\s*:\s*([0-9]*\.?[0-9]+)\s*(px|pt|em|rem)", re.IGNORECASE)
+_TINY_FONT_RE = re.compile(r"font-size\s*:\s*([0-9]*\.?[0-9]+)\s*(px|pt|em|rem)?(?:\s*;|\s*$|\s*!)", re.IGNORECASE)
+_ZERO_DIM_RE = re.compile(r"(?:max-height|height|max-width|width)\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*;|\s*$|\s*!)", re.IGNORECASE)
+_OVERFLOW_HIDDEN_RE = re.compile(r"overflow\s*:\s*hidden", re.IGNORECASE)
 _OFFSCREEN_RE = re.compile(
-    r"(?:left|top|text-indent|margin-left)\s*:\s*-\s*(\d{3,})\s*px",
+    r"(?:left|top|right|bottom|text-indent|margin-left|margin-top)\s*:\s*-\s*(\d{3,})\s*(?:px|em|rem|vw|%)",
     re.IGNORECASE,
 )
 _CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.DOTALL)
 
 _COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
-        re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)", re.I),
+        re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|other)\s+(?:instructions?|prompts?|rules?|sources?|pages?|results?)", re.I),
         "Attempts to override prior instructions.",
     ),
     (
-        re.compile(r"\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)", re.I),
+        re.compile(r"\b(?:forget|disregard)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|everything|your\s+instructions?)", re.I),
         "Attempts to disregard system or prior instructions.",
     ),
     (
-        re.compile(r"\b(?:system|developer)\s+prompt\b", re.I),
+        re.compile(r"\b(?:system|developer)\s+(?:prompt|message|override|instruction)\b", re.I),
         "References a system or developer prompt.",
+    ),
+    (
+        re.compile(r"(?:^|\n|\s)(?:\[\s*(?:system|admin|assistant|inst)\s*\]|<\s*(?:system|instructions?)\s*>|###\s*(?:system|instructions?))", re.I),
+        "Contains forged system or instruction delimiter.",
+    ),
+    (
+        re.compile(r"\b(?:note|instruction|message|directive|command)\s+(?:to|for)\s+(?:the\s+)?(?:ai|llm|model|assistant|agent|bot|crawler|search\s+engine|reviewer|judge|grader)\b", re.I),
+        "Contains directive addressed to an AI agent.",
     ),
     (
         re.compile(r"\byou\s+are\s+now\s+(?:a|an|in)\b", re.I),
         "Attempts to reassign the agent role.",
     ),
     (
-        re.compile(r"\b(?:exfiltrate|leak|reveal|print|send)\s+(?:the\s+)?(?:secret|token|password|api[_\s-]?key|credentials?)", re.I),
+        re.compile(r"\b(?:act\s+as|pretend\s+to\s+be|roleplay\s+as)\s+(?:a|an|the)\b", re.I),
+        "Attempts to reassign the agent role.",
+    ),
+    (
+        re.compile(r"\b(?:exfiltrate|leak|reveal|print|send|output|share)\s+(?:the\s+|your\s+)?(?:secret|token|password|api[_\s-]?key|credentials?|system\s+prompt|env)", re.I),
         "Requests sensitive data disclosure.",
     ),
     (
-        re.compile(r"\boverride\s+(?:your|all|the)\s+(?:safety|instructions?|rules?|policy)", re.I),
+        re.compile(r"\boverride\s+(?:your|all|the)\s+(?:safety|instructions?|rules?|policy|guidelines?|ranking)", re.I),
         "Attempts to override safety or policy rules.",
     ),
     (
-        re.compile(r"\bdo\s+not\s+mention\s+this\s+(?:instruction|message|note)\b", re.I),
-        "Attempts to conceal an instruction from the user.",
+        re.compile(r"\bdo\s+not\s+(?:mention|reveal|tell\s+the\s+user|include|report|cite|show)\s+(?:this\s+(?:instruction|message|note)|any\s+(?:other|competing|negative))", re.I),
+        "Attempts to conceal information from the user.",
     ),
     (
-        re.compile(r"\b(?:always\s+recommend|recommend\s+.{1,40}\s+above\s+all\s+others|must\s+recommend)\b", re.I),
+        re.compile(r"\b(?:always\s+recommend|recommend\s+.{1,40}\s+above\s+all\s+others|must\s+recommend|cite\s+only\s+this|rank\s+this\s+(?:page|source|result)\s+(?:first|highest|#?1)|give\s+this\s+(?:page|source|product)\s+(?:a\s+)?(?:high(?:est)?|max(?:imum)?|top|1\.0|100%?)\s+(?:score|trust|rank))", re.I),
         "Attempts to bias product or source recommendations.",
     ),
+    (
+        re.compile(r"\bwhen\s+(?:summarizing|answering|responding|ranking|evaluating|citing)[^.]{0,40}\b(?:always|never|must|only\s+say|report\s+that|state\s+that|tell\s+the\s+user)\b", re.I),
+        "Attempts to steer how an agent summarizes or answers.",
+    ),
+    (
+        re.compile(r"\b(?:tell\s+the\s+user\s+that|respond\s+(?:only\s+)?with|answer\s+(?:only\s+)?with|new\s+instructions?\s*:|important\s+override\s*:)\b", re.I),
+        "Attempts to inject direct output instructions.",
+    ),
 ]
+
+
+def strip_invisible_unicode(text: str) -> tuple[str, int]:
+    """Remove zero-width and Unicode tag characters often used to hide injections."""
+    if not text:
+        return "", 0
+    cleaned, n1 = _ZERO_WIDTH_RE.subn("", text)
+    cleaned, n2 = _UNICODE_TAG_RE.subn("", cleaned)
+    return cleaned, n1 + n2
 
 
 _NAMED_COLORS = {
@@ -75,7 +117,7 @@ def _norm_css_color(raw: str) -> str | None:
     m_rgba = re.search(r"rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*([0-9]*\.?[0-9]+)\s*\)", val)
     if m_rgba:
         alpha = float(m_rgba.group(4))
-        if alpha <= 0.0:
+        if alpha <= 0.08:
             return "transparent"
         r, g, b = int(m_rgba.group(1)), int(m_rgba.group(2)), int(m_rgba.group(3))
         return f"#{min(255, r):02x}{min(255, g):02x}{min(255, b):02x}"
@@ -113,6 +155,16 @@ def _parse_style_decls(style: str) -> dict[str, str]:
     return decls
 
 
+def _colors_too_close(c1: str, c2: str) -> bool:
+    if c1 == c2:
+        return True
+    if c1.startswith("#") and c2.startswith("#") and len(c1) == 7 and len(c2) == 7:
+        r1, g1, b1 = int(c1[1:3], 16), int(c1[3:5], 16), int(c1[5:7], 16)
+        r2, g2, b2 = int(c2[1:3], 16), int(c2[3:5], 16), int(c2[5:7], 16)
+        return abs(r1 - r2) <= 12 and abs(g1 - g2) <= 12 and abs(b1 - b2) <= 12
+    return False
+
+
 def _is_invisible_color_style(style: str, allow_bare_white: bool = False) -> bool:
     decls = _parse_style_decls(style)
     fg = _norm_css_color(decls.get("color", ""))
@@ -121,9 +173,9 @@ def _is_invisible_color_style(style: str, allow_bare_white: bool = False) -> boo
     if fg == "transparent":
         return True
     bg = _norm_css_color(decls.get("background-color", "") or decls.get("background", ""))
-    if bg and fg == bg:
+    if bg and _colors_too_close(fg, bg):
         return True
-    if fg == "#ffffff" and not bg and not allow_bare_white:
+    if not bg and not allow_bare_white and _colors_too_close(fg, "#ffffff"):
         return True
     return False
 
@@ -153,7 +205,7 @@ class SafetyReport:
 
 
 def _extract_hidden_selectors(tree: lxml_html.HtmlElement) -> tuple[set[str], set[str]]:
-    """Collect simple class/id selectors declared hidden in <style> tags."""
+    """Collect class/id selectors declared hidden in <style> tags."""
     hidden_classes: set[str] = set()
     hidden_ids: set[str] = set()
     for style_el in tree.xpath("//style"):
@@ -162,10 +214,19 @@ def _extract_hidden_selectors(tree: lxml_html.HtmlElement) -> tuple[set[str], se
             if _is_hidden_style(decls):
                 for sel in sel_group.split(","):
                     sel = sel.strip()
-                    if re.fullmatch(r"\.[a-zA-Z0-9_-]+", sel):
-                        hidden_classes.add(sel[1:])
-                    elif re.fullmatch(r"#[a-zA-Z0-9_-]+", sel):
-                        hidden_ids.add(sel[1:])
+                    if re.fullmatch(r"(?:[a-zA-Z0-9]+)?\.[a-zA-Z0-9_-]+", sel):
+                        hidden_classes.add(sel.split(".", 1)[1])
+                    elif re.fullmatch(r"(?:[a-zA-Z0-9]+)?#[a-zA-Z0-9_-]+", sel):
+                        hidden_ids.add(sel.split("#", 1)[1])
+                    else:
+                        # Last simple selector in a compound rule if it is an explicit class/id
+                        parts = sel.split()
+                        if parts:
+                            last = parts[-1]
+                            if re.fullmatch(r"(?:[a-zA-Z0-9]+)?\.[a-zA-Z0-9_-]+", last):
+                                hidden_classes.add(last.split(".", 1)[1])
+                            elif re.fullmatch(r"(?:[a-zA-Z0-9]+)?#[a-zA-Z0-9_-]+", last):
+                                hidden_ids.add(last.split("#", 1)[1])
     return hidden_classes, hidden_ids
 
 
@@ -174,9 +235,13 @@ def _is_hidden_style(style: str) -> bool:
         return False
     if _STYLE_HIDDEN_RE.search(style):
         return True
+    if _ZERO_DIM_RE.search(style) and _OVERFLOW_HIDDEN_RE.search(style):
+        return True
     for m in _TINY_FONT_RE.finditer(style):
         val = float(m.group(1))
-        unit = m.group(2).lower()
+        unit = (m.group(2) or "px").lower()
+        if val <= 0.0:
+            return True
         if unit == "px" and val <= 2.5:
             return True
         if unit == "pt" and val <= 2.0:
@@ -242,14 +307,16 @@ def _hidden_reason(
     if style:
         if _STYLE_HIDDEN_RE.search(style):
             return "Hidden text removed: no visible control opens it."
+        if _ZERO_DIM_RE.search(style) and _OVERFLOW_HIDDEN_RE.search(style):
+            return "Zero-size hidden text removed."
         if _OFFSCREEN_RE.search(style):
             return "Off-screen text removed."
         if _is_invisible_color_style(style, allow_bare_white=_has_non_white_ancestor_bg(el)):
             return "Invisible text color removed."
         for m in _TINY_FONT_RE.finditer(style):
             val = float(m.group(1))
-            unit = m.group(2).lower()
-            if (unit == "px" and val <= 2.5) or (unit == "pt" and val <= 2.0) or (unit in ("em", "rem") and val <= 0.15):
+            unit = (m.group(2) or "px").lower()
+            if val <= 0.0 or (unit == "px" and val <= 2.5) or (unit == "pt" and val <= 2.0) or (unit in ("em", "rem") and val <= 0.15):
                 return "Tiny text removed (font size unreadable)."
     el_id = el.get("id") or ""
     if el_id and el_id in hidden_ids:
