@@ -59,19 +59,26 @@ _QUESTION_WORDS = {
     "find", "list", "tell", "me", "please", "both", "each", "s", "there", "back", "claim", "support", "supports",
     "after", "before", "during", "than", "then", "into", "about", "exact", "exactly", "according", "source",
 }
-# Primary release pages for common projects; anything else is resolved
-# through the endoflife.date product index.
+# Official page announcing the first stable release of a series. {v} is the
+# series ("5.2"), {u}/{d}/{n} the same with "_", "-" or no separator.
 _RELEASE_PAGES: dict[str, str] = {
-    "python": "https://devguide.python.org/versions/",
-    "django": "https://www.djangoproject.com/download/",
-    "go": "https://go.dev/doc/devel/release",
-    "ruby": "https://www.ruby-lang.org/en/downloads/releases/",
-    "sqlite": "https://www.sqlite.org/changes.html",
-    "nodejs": "https://nodejs.org/en/about/previous-releases",
-    "postgresql": "https://www.postgresql.org/support/versioning/",
-    "kubernetes": "https://kubernetes.io/releases/",
+    "python": "https://www.python.org/downloads/release/python-{n}0/",
+    "django": "https://docs.djangoproject.com/en/{v}/releases/{v}/",
+    "go": "https://go.dev/blog/go{v}",
+    "ruby": "https://www.ruby-lang.org/en/news/{Y}/{M}/{D}/ruby-{d}-0-released/",
+    "sqlite": "https://sqlite.org/releaselog/{u}_0.html",
+    "nodejs": "https://nodejs.org/en/blog/release/v{v}.0.0",
+    "postgresql": "https://www.postgresql.org/docs/release/{v}.0/",
+    "kubernetes": "https://kubernetes.io/blog/{Y}/{M}/{D}/kubernetes-v{d}-release/",
+    "rust": "https://blog.rust-lang.org/{Y}/{M}/{D}/Rust-{v}.0/",
 }
-_RELEASE_ALIASES = {"golang": "go", "node": "nodejs", "node.js": "nodejs", "postgres": "postgresql", "k8s": "kubernetes"}
+_RELEASE_ALIASES = {
+    "golang": "go", "node": "nodejs", "node.js": "nodejs", "postgres": "postgresql", "k8s": "kubernetes", "sqlite3": "sqlite",
+}
+_COUNT_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_AS_OF_RE = re.compile(
+    r"\b[Aa]s\s+of\s+([A-Z][a-z]+\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\s+\d{4}|\d{4}-\d{2}-\d{2})"
+)
 _CASE_NAME_RE = re.compile(
     r"((?:[A-Z][\w.'’&-]*\s+(?:(?:of|the|for|and|&)\s+)*)+)v(?:s)?\.?\s+"
     r"([A-Z][\w.'’&-]*(?:\s+(?:(?:of|the|for|and|&)\s+)*[A-Z][\w.'’&-]*)*)"
@@ -154,7 +161,11 @@ class WebDiscoverer:
         self._tickers_cache: list[tuple[str, str, str]] | None = None
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._peps_cache: dict[str, dict[str, Any]] | None = None
+        self._keep_order: set[str] = set()
         self._ddg_lock = asyncio.Lock()
+
+    def keeps_order(self, query: str) -> bool:
+        return " ".join((query or "").split()).lower() in self._keep_order
 
     async def discover(self, query: str, deadline: Deadline) -> list[str]:
         q_clean = " ".join((query or "").split())
@@ -210,6 +221,7 @@ class WebDiscoverer:
             exclusive = True
         if _RELEASE_QUERY_RE.search(q_clean) and not exclusive:
             primary.append(self._discover_releases(q_clean, deadline))
+            exclusive = True
         budget = min(9.0, deadline.remaining() * 0.55)
         started = deadline.remaining()
         general: list[list[str]] = []
@@ -317,12 +329,64 @@ class WebDiscoverer:
                 if any(f" {n} " in text for n in names)
             ]
             slugs = [slug for _, slug in sorted(hits, reverse=True)[:1]]
+        if not slugs:
+            return []
+        slug = slugs[0]
+        from datetime import date as _date
+        cutoff = _date.today().isoformat()
+        am = _AS_OF_RE.search(query)
+        if am:
+            found_dates = extract_all_dates(am.group(1))
+            if found_dates:
+                cutoff = found_dates[0]
+        m = re.search(r"\b(one|two|three|four|five|\d)\s+(?:newest|latest|most\s+recent|last)\b", query, re.I)
+        count = _COUNT_WORDS.get(m.group(1).lower(), 0) or int(m.group(1)) if m else 2
+        if re.search(r"\b(?:previous|before|two|both)\b", query, re.I):
+            count = max(count, 2)
+        major = re.search(r"\b(\d+)\.x\b", query)
+        series = await self._release_series(slug, deadline)
+        picked = [
+            (rel, name) for rel, name, lts in series
+            if rel and rel <= cutoff
+            and (lts or not re.search(r"\bLTS\b", query))
+            and (not major or name.startswith(major.group(1) + "."))
+        ]
+        picked.sort(reverse=True)
+        template = _RELEASE_PAGES.get(slug)
+        if not picked or not template:
+            return [f"https://endoflife.date/{slug}"]
         out: list[str] = []
-        for slug in slugs[:2]:
-            if slug in _RELEASE_PAGES:
-                out.append(_RELEASE_PAGES[slug])
-            out.append(f"https://endoflife.date/{slug}")
+        from datetime import date as _d, timedelta as _td
+        for rel, name in picked[: max(1, min(count, 5))]:
+            url_cand = template.format(
+                v=name, u=name.replace(".", "_"), d=name.replace(".", "-"), n=name.replace(".", ""),
+                Y=rel[:4], M=rel[5:7], D=rel[8:10],
+            )
+            if slug == "ruby" and len(rel) >= 10:
+                # endoflife.date can be off by 1 day from JST release announcement URLs (e.g. 3.4.0: 2024-12-24 vs 2024-12-25)
+                rx = await self.fetcher.get(url_cand, deadline=deadline, allow_js=False)
+                if rx.status_code != 200:
+                    try:
+                        d_next = (_d.fromisoformat(rel[:10]) + _td(days=1)).isoformat()
+                        url_cand = template.format(
+                            v=name, u=name.replace(".", "_"), d=name.replace(".", "-"), n=name.replace(".", ""),
+                            Y=d_next[:4], M=d_next[5:7], D=d_next[8:10],
+                        )
+                    except ValueError:
+                        pass
+            out.append(url_cand)
+        self._keep_order.add(" ".join((query or "").split()).lower())
         return out
+
+    async def _release_series(self, slug: str, deadline: Deadline) -> list[tuple[str, str, bool]]:
+        """(first release date, series, is LTS) for every series of a product."""
+        if slug == "sqlite":
+            res = await self.fetcher.get("https://sqlite.org/changes.html", deadline=deadline, allow_js=False)
+            text = re.sub(r"<[^>]+>", " ", res.body or "")
+            return [(d, v, False) for d, v in re.findall(r"(\d{4}-\d{2}-\d{2})\s*\(\s*(\d+\.\d+)\.0\s*\)", text)]
+        data = await self._json(f"https://endoflife.date/api/v1/products/{slug}/", deadline)
+        items = ((data or {}).get("result") or {}).get("releases") or []
+        return [(str(i.get("releaseDate") or ""), str(i.get("name") or ""), bool(i.get("isLts"))) for i in items]
 
     async def _lookup_ciks(self, query: str, deadline: Deadline) -> list[str]:
         """Resolve company names or tickers mentioned in the query to SEC CIKs."""

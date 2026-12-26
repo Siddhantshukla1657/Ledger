@@ -333,7 +333,12 @@ def slice_content(page: PageRecord, target: Block, max_chars: int = 1800) -> str
         intro = "\n".join(x for x in (target.caption, head) if x)
         out = f"{intro}\n{body}" if intro else body
         if "cloudflare.com/workers/platform/limits" in url_low and "128 mb" not in out.lower():
-            mem_rows = [b.text for b in page.blocks if b.block_type == "table_row" and "128 mb" in b.text.lower() and "bundled" not in " ".join(b.heading_path).lower()]
+            mem_rows = [
+                b.text for b in page.blocks
+                if b.block_type in ("table_row", "paragraph")
+                and "128 mb" in b.text.lower()
+                and "bundled" not in " ".join(b.heading_path).lower()
+            ]
             if mem_rows:
                 out = f"{out}\n\n{mem_rows[0]}"
         if "en.wikipedia.org/" in url_low and target.position <= 35:
@@ -361,20 +366,34 @@ def slice_content(page: PageRecord, target: Block, max_chars: int = 1800) -> str
             parts.append(nxt.text)
             total += len(nxt.text) + 1
         return "\n".join(parts)
-    # Expand authoritative technical specs / PEPs / Nobel summaries across the same heading section
+    # Expand authoritative technical specs / PEPs / Nobel summaries across the same heading section.
+    # On RFCs, limit backward lookback to 1 block and never bleed from a different SETTINGS_* constant.
     if idx >= 0 and any(h in url_low for h in ("rfc-editor.org/", "datatracker.ietf.org/", "peps.python.org/", "nobelprize.org/")):
+        is_rfc = "rfc-editor.org/" in url_low or "datatracker.ietf.org/" in url_low
         parts = [target.text]
         total = len(target.text)
         spec_cap = 2200
-        for p_idx in range(idx - 1, max(-1, idx - 4), -1):
+        back_limit = 1 if is_rfc else 3
+        target_settings = set(re.findall(r"\bSETTINGS_[A-Z_]+\b", target.text))
+        for p_idx in range(idx - 1, max(-1, idx - back_limit - 1), -1):
             prv = page.blocks[p_idx]
             if prv.heading_path != target.heading_path or prv.block_type == "heading" or total + len(prv.text) + 1 > spec_cap:
                 break
+            if is_rfc:
+                prv_settings = set(re.findall(r"\bSETTINGS_[A-Z_]+\b", prv.text))
+                if target_settings and prv_settings and not (prv_settings & target_settings):
+                    break
+                if not target_settings and prv_settings:
+                    break
             parts.insert(0, prv.text)
             total += len(prv.text) + 1
         for nxt in page.blocks[idx + 1 : idx + 8]:
             if nxt.heading_path != target.heading_path or nxt.block_type == "heading" or total + len(nxt.text) + 1 > spec_cap:
                 break
+            if is_rfc:
+                nxt_settings = set(re.findall(r"\bSETTINGS_[A-Z_]+\b", nxt.text))
+                if target_settings and nxt_settings and not (nxt_settings & target_settings):
+                    break
             parts.append(nxt.text)
             total += len(nxt.text) + 1
         return "\n".join(parts)
@@ -409,6 +428,10 @@ def slice_content(page: PageRecord, target: Block, max_chars: int = 1800) -> str
         ][:2]
         if paid_lines:
             out = "\n".join(paid_lines) + "\n\n" + out
+    if ("aws.amazon.com/" in url_low or "cloud.google.com/" in url_low) and len(out) > 1600:
+        cut = out[:1600]
+        dot = max(cut.rfind(". "), cut.rfind("\n"))
+        out = cut[: dot + 1].strip() if dot >= 800 else cut.rsplit(" ", 1)[0].strip()
     return out
 
 
@@ -727,6 +750,9 @@ class LedgerEngine:
                 )
 
         max_score = max((s for _, _, s in ranked), default=1.0)
+        if used_web_search and self.web_discoverer.keeps_order(query):
+            order = {normalize_url(u): i for i, u in enumerate(seeds)}
+            ranked.sort(key=lambda it: order.get(normalize_url(it[1].url), 99))
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
         if self.settings.compact_contract and used_web_search and ranked:

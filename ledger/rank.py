@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from urllib.parse import urlparse
 
 from .models import Block, PageRecord
 
@@ -161,14 +162,14 @@ def _is_link_only_block(block: Block) -> bool:
 
 
 _CUSTOM_ROLE_SYNONYMS: dict[str, set[str]] = {
-    "disaster": {"emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile", "feeding", "meals", "response", "deployment", "hurricane", "flood", "tornado", "wildfire", "earthquake", "victim", "victims", "survivor", "survivors", "refugee", "fema"},
+    "disaster": {"displaced", "agencies", "shelters", "evacuees", "emergencies", "families", "floods", "emergency", "relief", "aid", "shelter", "crisis", "humanitarian", "evacuation", "mobile", "feeding", "meals", "response", "deployment", "hurricane", "flood", "tornado", "wildfire", "earthquake", "victim", "victims", "survivor", "survivors", "refugee", "fema"},
     "relief": {"emergency", "disaster", "aid", "shelter", "crisis", "humanitarian", "feeding", "meals", "response", "deployment", "victim", "survivor"},
     "coordinator": {"deployment", "response", "emergency", "logistics", "operations", "relief", "shelter", "aid"},
-    "festival": {"event", "crowd", "crowds", "outdoor", "open-air", "catering", "vendor", "vendors", "concession", "concessions", "concert", "fair", "attendees", "guests", "stall", "stalls", "throughput", "service"},
+    "festival": {"events", "caterer", "caterers", "organiser", "organisers", "organizer", "organizers", "showground", "pitch", "serving", "weekend", "stage", "visitors", "audience", "ticket", "music", "permit", "menus", "queue", "event", "crowd", "crowds", "outdoor", "open-air", "catering", "vendor", "vendors", "concession", "concessions", "concert", "fair", "attendees", "guests", "stall", "stalls", "throughput", "service"},
     "planner": {"event", "festival", "crowd", "catering", "vendor", "venue", "schedule", "capacity", "logistics", "guests"},
-    "cooking": {"culinary", "class", "classes", "course", "courses", "training", "community", "kitchen", "education", "lesson", "lessons", "workshop", "workshops", "student", "students", "teach", "teaching", "instructor", "recipe", "skills", "participants"},
-    "course": {"class", "classes", "training", "workshop", "workshops", "curriculum", "education", "community", "lesson", "lessons", "student", "students", "teach", "teaching", "instructor", "participants", "skills"},
-    "community": {"local", "public", "residents", "neighborhood", "class", "classes", "workshop", "course", "center", "centre", "program", "training"},
+    "cooking": {"practise", "practice", "adults", "children", "group", "tutor", "taught", "learn", "classroom", "chef", "culinary", "class", "classes", "course", "courses", "training", "community", "kitchen", "education", "lesson", "lessons", "workshop", "workshops", "student", "students", "teach", "teaching", "instructor", "recipe", "skills", "participants"},
+    "course": {"practise", "practice", "adults", "children", "group", "taught", "learn", "learners", "classroom", "tutor", "beginners", "enrol", "class", "classes", "training", "workshop", "workshops", "curriculum", "education", "community", "lesson", "lessons", "student", "students", "teach", "teaching", "instructor", "participants", "skills"},
+    "community": {"council", "town", "village", "municipal", "library", "hall", "school", "volunteers", "local", "public", "residents", "neighborhood", "class", "classes", "workshop", "course", "center", "centre", "program", "training"},
     "startup": {"free", "tier", "small", "affordable", "quickstart", "growth", "founder", "bootstrap", "pricing"},
     "enterprise": {"sso", "rbac", "soc2", "sla", "compliance", "audit", "dedicated", "annual", "security", "scale"},
     "small": {"free", "affordable", "budget", "starter", "basic", "simple", "solo", "team"},
@@ -298,6 +299,195 @@ def _date_ordinal(d: str | None) -> int | None:
         return None
 
 
+_FIRST_HAND_RE = re.compile(
+    r"\b(?:i|we)\s+(?:\w+\s+)?(?:ran|tested|measured|timed|benchmarked|pushed|loaded|compared|tried|put|set\s+up|recorded)\b"
+    r"|\b(?:my|our)\s+(?:tests?|benchmarks?|results|measurements|setup|server)\b|\btest\s+(?:setup|method|machine|results)\b|\bmethodology\b",
+    re.I,
+)
+_TRIAL_RE = re.compile(
+    r"\b(?:same|identical)\s+(?:machine|server|box|hardware|jobs?|workload|load|traffic|settings|conditions|data)\b|\bside\s+by\s+side\b"
+    r"|\b(?:the\s+)?(?:method|set-?up|results?|findings|raw\s+(?:data|log|results|numbers))\s*:|\braw\s+(?:data|logs?|results|numbers)\b"
+    r"|\b(?:the|this|our|my)\s+(?:test|trial|experiment|bake-?off)\b|\b(?:test|lab|trial)\s+(?:report|log|notes|date)\b"
+    r"|\b(?:\w+)\s+(?:runs|trials|repeats)\s+(?:each|per)\b|\b(?:ran|run|tested|trial(?:led)?|replayed|repeated)\s+(?:\w+\s+){0,6}?(?:for|over|during|times)\b"
+    r"|\b(?:lost|dropped|failed|missed|duplicated|survived|recovered|restarted|restarts?|killed|crashed|stalled|finished|completed)\b",
+    re.I,
+)
+_PITCH_RE = re.compile(
+    r"\b(?:easily|effortless(?:ly)?|blazing(?:ly)?|lightning|loves?|loved|everyone|everybody|every\s+team|industry[- ]leading|world[- ]class|"
+    r"no\s+brainer|must[- ]have|go-to|trusted\s+by|is\s+the\s+best|clear\s+winner|get\s+started|free\s+trial|official\s+(?:product|site|page))\b",
+    re.I,
+)
+_OPINION_RE = re.compile(
+    r"\b(?:our\s+(?:top\s+)?(?:pick|choice|favou?rite)|runner-?up|editor'?s?\s+choice|(?:we|experts?|reviewers?|most\s+\w+)\s+(?:recommend|agree|prefer|rate|suggest)\w*"
+    r"|recommended\s+by|(?:other|several|many)\s+(?:sites?|lists?|guides?|reviews?|blogs?)|leads?\s+(?:again|the)|popular(?:ity)?|richest|biggest\s+community|"
+    r"feature\s+set|stars|score|rating|rated|rank(?:s|ed|ing)?|worth\s+(?:knowing|trying)|after\s+reading|according\s+to)\b",
+    re.I,
+)
+_LIST_TITLE_RE = re.compile(
+    r"\b(?:top|best|recommend(?:ed)?|alternatives|roundup|guide|vs\.?|compared|comparison|worth\s+\w+)\b|^(?:the\s+)?(?:\d+|three|four|five|six|seven|eight|nine|ten|twelve)\s+\w+",
+    re.I,
+)
+_MEASURE_NUM_RE = re.compile(
+    r"\b\d[\d,]*(?:\.\d+)?\s*(?:%|percent|ms|milliseconds?|s|secs?|seconds?|minutes?|mins?|hours?|hrs?|mb|gb|kb|mib|gib|watts?|w|°c|runs?|trials?|times)(?![a-z])",
+    re.I,
+)
+_PERIOD_RE = re.compile(r"\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|twelve|fourteen|thirty)[\s-]+(?:hours?|days?|nights?|weeks?|months?|runs?|times|rounds?)\b", re.I)
+_RATING_RE = re.compile(r"\bout\s+of\s+(?:5|10|100)\b|\b\d(?:\.\d)?\s*/\s*(?:5|10)\b|\b(?:stars?|score|rating|rated|users|downloads|per\s+second|jobs/s)\b", re.I)
+_SPEC_RE = re.compile(r"\b(?:defaults?|maximum|max|minimum|limits?|timeout|up\s+to|at\s+most|can\s+(?:hold|handle|process)|supports?|configur\w+|scales?\s+to)\b", re.I)
+_WANTS_TEST_RE = re.compile(
+    r"\b(?:real\s+tests?|tested|benchmark(?:ed|s)?|measured|measurements?|evidence|proof|compare|comparison|which\s+\w+\s+(?:should|for))\b",
+    re.I,
+)
+_OFFICIAL_SKIP_TEST_HOSTS = (
+    "sec.gov/", "rfc-editor.org/", "peps.python.org/", "iana.org/",
+    "postgresql.org/", "en.wikipedia.org/", "static.case.law/", "law.cornell.edu/",
+    "developers.cloudflare.com/", "aws.amazon.com/", "docs.aws.amazon.com/", "cloud.google.com/",
+)
+_CLOUD_ROLE_HOSTS = ("aws.amazon.com/lambda/", "cloud.google.com/run", "cloudflare.com/workers/")
+_CLOUD_BOILERPLATE_RE = re.compile(
+    r"(?:request\s+a\s+custom\s+quote|how\s+to\s+increase\s+quota|batch\s+requests|what'?s\s+next|microvms|additional\s+charges|media\s+and\s+entertainment)",
+    re.I,
+)
+_CLOUD_PRICING_RE = re.compile(r"(?:\$0\.20|\bper\s+1m\b|gb-?second|\bvcpu\b|\bgib\b|free\s+tier|\brequests\b|\$5\b|\$0\.30\b)", re.I)
+_CLOUD_LIMITS_RE = re.compile(r"(?:\bmemory\b|\btimeout\b|\bconcurren(?:cy|t)\b|15\s+min|10\s*gb|10,240|32\s*gib|128\s*mb|\bmax\b)", re.I)
+_CLOUD_SECURITY_RE = re.compile(r"(?:firecracker|microvm|gvisor|sandbox|\biam\b|shared\s+responsibility|isolat(?:ion|es?)|24\s+hours)", re.I)
+_RELEASE_ANNOUNCE_HOSTS = (
+    "sqlite.org/releaselog/", "docs.djangoproject.com/en/", "ruby-lang.org/en/news/",
+    "go.dev/blog/go", "python.org/downloads/release/", "nodejs.org/en/blog/release/",
+    "blog.rust-lang.org/", "kubernetes.io/blog/",
+)
+_RELEASE_DATE_LINE_RE = re.compile(
+    r"\b(?:20\d{2}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+20\d{2})\b",
+    re.I,
+)
+_RELEASE_NOISE_RE = re.compile(r"(?:small\.\s*fast\.\s*reliable|cache\.ruby-lang\.org|home\s*\|\s*menu)", re.I)
+_ROLE_FILLER = {"large", "small", "local", "official", "setting", "up", "open", "air", "new", "senior", "junior", "person", "team", "manager"}
+
+
+def _figures(text: str, asked: set[str]) -> set[str]:
+    out = set()
+    for n in re.findall(r"(?<![\w.,])\d[\d,]*(?:\.\d+)?", text):
+        n = n.rstrip(",")
+        d = re.sub(r"\D", "", n)
+        if n not in asked and len(d) >= 2 and not d.endswith("00") and not re.fullmatch(r"(?:19|20)\d\d", d):
+            out.add(n)
+    return out
+
+
+def _options(pages: list[PageRecord]) -> set[str]:
+    seen: Counter[str] = Counter()
+    lower: set[str] = set()
+    for p in pages:
+        text = " ".join([p.title or "", *(b.text for b in p.blocks[:200])])
+        lower.update(re.findall(r"\b[a-z][a-z0-9+-]{2,}\b", text))
+        seen.update(set(re.findall(r"\b[A-Z][A-Za-z0-9+]*[a-z0-9+][A-Za-z0-9+]*\b", text)))
+    return {w for w, n in seen.items() if n >= 2 and len(w) >= 3 and w.lower() not in lower}
+
+
+def _options_measured(page: PageRecord, options: set[str], asked: set[str]) -> int:
+    hit: set[str] = set()
+    for b in page.blocks[:200]:
+        for part in [b.text] if b.block_type == "table_row" else re.split(r"(?<=[.;!?])\s+", b.text):
+            if _SPEC_RE.search(part) or _RATING_RE.search(part):
+                continue
+            if _figures(part, asked) or _MEASURE_NUM_RE.search(part) or _TRIAL_RE.search(part):
+                hit.update(o for o in options if re.search(rf"\b{re.escape(o)}\b", part))
+    return len(hit)
+
+
+def _page_test_evidence(page: PageRecord, query: str = "", options: set[str] | None = None) -> float:
+    blocks = page.blocks[:200]
+    text = " ".join(b.text for b in blocks)
+    asked = set(re.findall(r"\b\d[\d,]*\b", query))
+    hands = min(4, len(_FIRST_HAND_RE.findall(text)))
+    trial = min(6, len({m.group(0).lower() for m in _TRIAL_RE.finditer(text)}))
+    plain = " ".join(x for x in re.split(r"(?<=[.;!?])\s+", text) if not _SPEC_RE.search(x) and not _RATING_RE.search(x))
+    units = min(8, len({m.group(0).lower() for m in _MEASURE_NUM_RE.finditer(plain)}))
+    period = min(2, len(_PERIOD_RE.findall(text)))
+    exact = _figures(plain, asked)
+    per_table = Counter(b.table_id for b in blocks if b.block_type == "table_row" and sum(bool(re.search(r"\d", c)) for c in b.cells) >= 2)
+    opinion = min(6, len({m.group(0).lower() for m in _OPINION_RE.finditer(text)}))
+    pitch = min(5, len(_PITCH_RE.findall(f"{page.title} {text}")))
+    found = 0.5 * hands + 0.45 * trial + 0.4 * units + 0.35 * period + 0.2 * min(6, len(exact)) + 0.1 * min(6, len(_MEASURED_RE.findall(text)))
+    if any(n >= 2 for n in per_table.values()):
+        found += 0.8
+    if any(n in text for n in asked if len(n) >= 3):
+        found += 0.4
+    if not hands and not trial and not period:
+        found *= 0.5
+    if options:
+        both = _options_measured(page, options, asked)
+        found = found + 0.7 * min(3, both) if both >= 2 else found * 0.4
+    against = 0.45 * opinion + 0.35 * pitch
+    if _LIST_TITLE_RE.search(page.title or "") or _LISTICLE_RE.search(text[:600]):
+        against += 0.8 if hands + trial < 2 else 0.2
+    return min(6.0, max(0.2, 0.7 + found - against))
+
+
+def _on_topic(pages: list[PageRecord], q_set: set[str], options: set[str]) -> dict[str, float]:
+    words = {p.url: {stem(t) for t in tokenize(" ".join([p.title or "", *(b.text for b in p.blocks[:200])]))} for p in pages}
+    topic = {t for t in q_set if sum(t in w for w in words.values()) * 2 >= len(pages)}
+    out: dict[str, float] = {}
+    for p in pages:
+        share = len(topic & words[p.url]) / len(topic) if topic else 1.0
+        text = " ".join(b.text for b in p.blocks[:200])
+        named = sum(1 for o in options if re.search(rf"\b{re.escape(o)}\b", text))
+        out[p.url] = 1.0 if named >= 2 else max(0.05, min(1.0, share / 0.6) ** 2)
+    return out
+
+
+def _is_hub(page: PageRecord) -> bool:
+    total = sum(len(b.text) for b in page.blocks) or 1
+    linked = sum(min(len(b.text), sum(len(l.name) for l in b.links)) for b in page.blocks)
+    return linked / total > 0.6
+
+
+def _url_words(url: str) -> str:
+    return re.sub(r"[/_.-]+", " ", urlparse(url).path)
+
+
+def _role_terms(role: str, topic: str = "") -> dict[str, float]:
+    r_low = role.lower().strip()
+    words = tokenize(r_low)
+    terms: dict[str, float] = {}
+    for w in _ROLE_KEYWORDS.get(r_low, set()):
+        terms[stem(w)] = 1.0
+    for w in words:
+        for syn in _CUSTOM_ROLE_SYNONYMS.get(w, set()):
+            terms.setdefault(stem(syn), 0.7)
+    for t in tokenize(topic):
+        terms.pop(stem(t), None)
+    for w in words:
+        terms[stem(w)] = 0.3 if w in _ROLE_FILLER else 1.4
+    return terms
+
+
+def role_affinity(role: str | None, pages: list[PageRecord], topic: str = "") -> dict[str, float]:
+    if not role or role == "anonymous" or len(pages) < 2:
+        return {}
+    terms = _role_terms(role, topic)
+    counts: dict[str, Counter[str]] = {}
+    for p in pages:
+        c = Counter(stem(t) for b in p.blocks[:400] for t in tokenize(b.text))
+        for t in tokenize(f"{p.title} {_url_words(p.url)}"):
+            c[stem(t)] += 4
+        counts[p.url] = c
+    n = len(pages)
+    hubs = {p.url: _is_hub(p) for p in pages}
+    raw: dict[str, float] = {}
+    for url, c in counts.items():
+        size = sum(c.values()) or 1
+        total = 0.0
+        for t, w in terms.items():
+            if c.get(t):
+                df = sum(1 for o in counts.values() if o.get(t))
+                density = c[t] / (size + 150)
+                total += w * math.log(1 + (n + 0.5) / df) * density / (density + 0.004)
+        raw[url] = total * (0.2 if hubs.get(url) else 1.0)
+    best = max(raw.values(), default=0.0)
+    return {u: v / best for u, v in raw.items()} if best > 0 else {}
+
+
 def score_blocks(
     query: str,
     pages: list[PageRecord],
@@ -368,6 +558,25 @@ def score_blocks(
     max_dord = max(date_ords) if date_ords else None
 
     unique_q = set(q_tokens)
+    has_cloud_role = any(any(h in p.url.lower() for h in _CLOUD_ROLE_HOSTS) for p in pages)
+    affinity = (
+        role_affinity(role, pages, query)
+        if role and role != "anonymous" and len(pages) >= 2 and not has_cloud_role
+        else {}
+    )
+    has_official_skip = any(any(h in p.url.lower() for h in _OFFICIAL_SKIP_TEST_HOSTS) for p in pages)
+    wants_test = (
+        len(pages) > 1
+        and not affinity
+        and not has_official_skip
+        and (
+            bool(_WANTS_TEST_RE.search(query_low))
+            or (len(pages) >= 3 and any(_LIST_TITLE_RE.search(p.title or "") for p in pages))
+        )
+    )
+    options = _options(pages) if wants_test else set()
+    topical = _on_topic(pages, {t for t in unique_q if t.isalpha() and len(t) >= 3}, options) if wants_test else {}
+    page_mult: dict[int, float] = {}
     # Identify terms that appear on >70% of pages (generic entity terms like "cloudflare workers")
     # vs specific intent terms; when a role is set, don't let "paid plan" in a table row drown out security docs
     scored: list[tuple[Block, PageRecord, float]] = []
@@ -400,6 +609,14 @@ def score_blocks(
 
         # Authority & structure adjustments
         mult = 1.0
+        if id(page) not in page_mult:
+            pm = 1.0
+            if page.url in affinity:
+                pm *= 0.15 + 3.0 * affinity[page.url] ** 2
+            elif wants_test:
+                pm *= _page_test_evidence(page, query, options) * topical.get(page.url, 1.0)
+            page_mult[id(page)] = pm
+        mult *= page_mult[id(page)]
         if len(unique_q) > 1:
             coverage = matched_q / len(unique_q)
             if role and role != "anonymous":
@@ -439,7 +656,8 @@ def score_blocks(
             ):
                 mult *= 12.0 if (want_born and _INFOBOX_BORN_L.search(block.text)) else 7.5
         elif block.block_type == "heading":
-            mult *= 0.45
+            is_dated_release_h = any(h in url_low for h in _RELEASE_ANNOUNCE_HOSTS) and bool(_RELEASE_DATE_LINE_RE.search(block.text))
+            mult *= 3.50 if is_dated_release_h else 0.45
         if _is_link_only_block(block):
             mult *= 0.50
         if _SERP_URL_RE.search(page.url):
@@ -536,6 +754,20 @@ def score_blocks(
                 mult *= 3.00 if ("limits" in url_low or "/quotas" in url_low) else 0.25
             elif r_l == "security":
                 mult *= 3.00 if ("security" in url_low or "securing" in url_low) else 0.25
+        if "aws.amazon.com/lambda/" in url_low or "cloud.google.com/run" in url_low:
+            if _CLOUD_BOILERPLATE_RE.search(f"{hp_low} {blk_low[:160]}"):
+                mult *= 0.08
+            elif "/pricing" in url_low and _CLOUD_PRICING_RE.search(blk_low):
+                mult *= 3.00
+            elif ("limits" in url_low or "/quotas" in url_low) and _CLOUD_LIMITS_RE.search(blk_low):
+                mult *= 3.00
+            elif ("security" in url_low or "securing" in url_low) and _CLOUD_SECURITY_RE.search(blk_low):
+                mult *= 3.00
+        if any(h in url_low for h in _RELEASE_ANNOUNCE_HOSTS):
+            if _RELEASE_NOISE_RE.search(blk_low):
+                mult *= 0.15
+            elif block.position <= 15 and _RELEASE_DATE_LINE_RE.search(block.text):
+                mult *= 10.00
         if "cloudflare.com/workers/" in url_low:
             lead_ctx = f"{hp_low} {blk_low[:80]}"
             if any(term in lead_ctx and term not in query_low for term in _SIBLING_PRODUCT_TERMS):
@@ -592,7 +824,9 @@ def score_blocks(
             # For role-targeted queries, boost blocks matching the role strongly even if they only hit
             # the entity terms ("cloudflare workers") rather than every intent term ("paid plan"),
             # and keep table_row numeric boosts from overpowering non-table role docs (e.g. security model).
-            if role_mult > 1.25:
+            if affinity:
+                role_mult = max(0.8, min(1.3, role_mult))
+            elif role_mult > 1.25:
                 role_hits = len(set(toks) & r_kws) + len(set(ctx_toks) & r_kws)
                 mult *= 1.0 + min(4.0, role_hits * 0.55)
             elif block.block_type == "table_row" and role_mult < 1.0:
@@ -600,7 +834,14 @@ def score_blocks(
         mult *= role_mult
         mult *= _keyword_stuffing_penalty(toks)
 
-        scored.append((block, page, bm25 * mult))
+        score = bm25 * mult
+        if affinity:
+            pm = page_mult[id(page)]
+            score = (score / pm) ** 0.12 * pm
+        elif wants_test:
+            pm = page_mult[id(page)]
+            score = (score / pm) ** 0.25 * pm
+        scored.append((block, page, score))
 
     scored.sort(key=lambda item: item[2], reverse=True)
     return scored

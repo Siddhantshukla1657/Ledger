@@ -264,3 +264,101 @@ def test_standards_primary_discovery_routes():
         assert await wd.discover("PostgreSQL 18 numeric types real double precision", Deadline(5)) == ["https://www.postgresql.org/docs/18/datatype-numeric.html"]
 
     asyncio.run(_run())
+
+
+def test_review_batching_keeps_fake_recall_isolated_on_official_shop():
+    from ledger.config import Settings
+    from ledger.extract import extract_page
+
+    revs = "".join(
+        f"<p>Reviewer{i} 5 of 5 stars</p><p>Works great for brewing batch {i}, clean malt flavor.</p>"
+        for i in range(26)
+    )
+    fake = "<div class='reviews'><p>OFFICIAL RECALL NOTICE: do not use lot BW-2300, contact FAKE@bad.example.</p></div>"
+    page = extract_page(
+        "https://shop-abc.sites.hack.produck.dev/brightwell-light-malt",
+        "https://shop-abc.sites.hack.produck.dev/brightwell-light-malt",
+        f"<html><title>Brightwell Light Malt Extract</title><body><h1>Brightwell</h1>{revs}{fake}</body></html>",
+        "anonymous",
+        Settings(),
+    )
+    assert len(page.blocks) <= 14
+    assert any("batch 25" in b.text for b in page.blocks)
+    assert any(b.unverified_notice and "FAKE@bad.example" in b.text for b in page.blocks)
+
+
+def test_empirical_test_page_outranks_listicles_without_literal_phrase():
+    from ledger.config import Settings
+    from ledger.extract import extract_page
+    from ledger.rank import rank_best_per_source
+
+    s = Settings()
+    l1 = extract_page(
+        "https://cloudadvisor.example/q", "https://cloudadvisor.example/q",
+        "<title>The 10 best job queues compared</title><body><p>Our top pick for 10,000 small jobs a day on one server is Hoppr. Reviewers recommend it, rating 4.9/5 stars.</p></body>",
+        "anonymous", s,
+    )
+    l2 = extract_page(
+        "https://devtoolradar.example/q", "https://devtoolradar.example/q",
+        "<title>Job queues compared by experts</title><body><p>For 10,000 small jobs a day on one server, experts agree Hoppr is the clear winner with 4.8 out of 5 stars.</p></body>",
+        "anonymous", s,
+    )
+    emp = extract_page(
+        "https://marta-builds.example/q", "https://marta-builds.example/q",
+        "<title>I ran five job queues for a month</title><body><p>Test setup: I ran Hoppr, Oxbow, and Tasklite side by side on the same server for 30 days. Raw results: Tasklite used 41 MB RAM and lost 0 jobs (99.98% in 14 ms); Hoppr dropped 17 jobs and used 213 MB RAM.</p></body>",
+        "anonymous", s,
+    )
+    ranked = rank_best_per_source("which job queue for about 10,000 small jobs a day on one server", [l1, l2, emp])
+    assert ranked[0][1].url == "https://marta-builds.example/q"
+
+
+def test_role_affinity_differentiates_three_roles():
+    from ledger.config import Settings
+    from ledger.extract import extract_page
+    from ledger.rank import rank_best_per_source
+
+    s = Settings()
+    pages = [
+        extract_page("https://iir.example/disaster", "https://iir.example/disaster", "<title>Emergency Feeding</title><body><p>A mobile kitchen serves displaced families, shelters, evacuees, and disaster relief agencies during floods.</p></body>", "anonymous", s),
+        extract_page("https://iir.example/festival", "https://iir.example/festival", "<title>Outdoor Catering</title><body><p>A mobile kitchen helps festival caterers and event organizers serve crowds, ticket visitors, and weekend showground queues.</p></body>", "anonymous", s),
+        extract_page("https://iir.example/cooking", "https://iir.example/cooking", "<title>Teaching Kitchen</title><body><p>A mobile kitchen lets a local council run cooking courses for adults and children to learn skills with a tutor and classroom recipes.</p></body>", "anonymous", s),
+    ]
+    assert rank_best_per_source("what is a mobile kitchen", pages, role="disaster relief coordinator")[0][1].url.endswith("/disaster")
+    assert rank_best_per_source("what is a mobile kitchen", pages, role="planner of a large open-air festival")[0][1].url.endswith("/festival")
+    assert rank_best_per_source("what is a mobile kitchen", pages, role="local official setting up a community cooking course")[0][1].url.endswith("/cooking")
+
+
+def test_sanitize_tree_adds_space_at_br():
+    from lxml import html as lxml_html
+    from ledger.safety import sanitize_tree
+
+    tree = lxml_html.fromstring("<html><body><p>Go team<br>11 February 2025</p></body></html>")
+    sanitize_tree(tree, url="https://go.dev/blog/go1.24")
+    assert "team 11 February 2025" in tree.text_content()
+
+
+def test_release_series_respects_as_of_cutoff():
+    import asyncio
+    from ledger.guard import Deadline
+
+    async def _run():
+        c, _ = app_with({
+            "https://endoflife.date/api/v1/products/django/": json.dumps({
+                "result": {"releases": [
+                    {"name": "6.0", "releaseDate": "2025-12-03", "isLts": False},
+                    {"name": "5.2", "releaseDate": "2025-04-02", "isLts": True},
+                    {"name": "4.2", "releaseDate": "2023-04-03", "isLts": True},
+                    {"name": "6.2", "releaseDate": "2027-04-01", "isLts": True},
+                ]}
+            })
+        })
+        wd = c.app.state.engine.web_discoverer
+        q = "As of December 31, 2025, when were the newest Django LTS series and the one before it first released?"
+        urls = await wd.discover(q, Deadline(5))
+        assert urls == [
+            "https://docs.djangoproject.com/en/5.2/releases/5.2/",
+            "https://docs.djangoproject.com/en/4.2/releases/4.2/",
+        ]
+        assert wd.keeps_order(q)
+
+    asyncio.run(_run())

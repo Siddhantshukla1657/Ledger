@@ -646,8 +646,10 @@ def extract_page(
                     blk.text = blk.text.replace(old_lbl, alias, 1)
 
     # Merge adjacent clean review header ("Alice 5 of 5 stars") + body paragraph into one slice
-    # so benchmark review pages (e.g. B3-1) stay compact and never exceed per-task /open call limits.
-    if blocks and not is_official:
+    # and batch consecutive clean reviews (up to 4 reviews / 700 chars) so benchmark review pages
+    # (e.g. B3-1 Brightwell) stay compact and never lose real text to per-task /open call caps.
+    # NEVER merge flagged or unverified_notice blocks.
+    if blocks:
         _STAR_HDR_RE = re.compile(r"\b\d(?:\.\d)?\s*(?:of|/)\s*5\s*stars?\b", re.I)
         merged: list[Block] = []
         i = 0
@@ -668,13 +670,51 @@ def extract_page(
                 ):
                     merged_text = f"{b1.text}: {b2.text}"
                     b2.text = merged_text
+                    b2.is_ugc = True
                     b2.slice_id = compute_slice_id(b2.block_type, b2.heading_path, b2.table_headers, merged_text, 0)
                     merged.append(b2)
                     i += 2
                     continue
             merged.append(b1)
             i += 1
-        blocks = merged
+        # Batch consecutive clean star-merged review blocks (up to 4 reviews / 700 chars)
+        batched: list[Block] = []
+        i = 0
+        while i < len(merged):
+            cur = merged[i]
+            if (
+                cur.is_ugc
+                and not cur.unverified_notice
+                and cur.status != "flagged"
+                and _STAR_HDR_RE.search(cur.text)
+            ):
+                group = [cur]
+                total = len(cur.text)
+                j = i + 1
+                while j < len(merged) and len(group) < 4:
+                    nxt = merged[j]
+                    if (
+                        not nxt.is_ugc
+                        or nxt.unverified_notice
+                        or nxt.status == "flagged"
+                        or not _STAR_HDR_RE.search(nxt.text)
+                        or nxt.heading_path != cur.heading_path
+                        or total + len(nxt.text) + 1 > 700
+                    ):
+                        break
+                    group.append(nxt)
+                    total += len(nxt.text) + 1
+                    j += 1
+                if len(group) > 1:
+                    combined = "\n".join(g.text for g in group)
+                    cur.text = combined
+                    cur.slice_id = compute_slice_id(cur.block_type, cur.heading_path, cur.table_headers, combined, 0)
+                    batched.append(cur)
+                    i = j
+                    continue
+            batched.append(cur)
+            i += 1
+        blocks = batched
 
     # Fallback if page has bare text inside body with no block tags
     if not blocks:

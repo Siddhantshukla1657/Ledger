@@ -377,6 +377,15 @@ def sanitize_tree(tree: lxml_html.HtmlElement, url: str = "") -> SafetyReport:
         or bool(tree.xpath("//*[starts-with(name(),'ix:') or starts-with(name(),'xbrli:')]"))
     )
 
+    # 0. A line break or nested block separates words ("Go team<br>11 Feb" -> "Go team 11 Feb").
+    for el in tree.iter("br", "p", "div", "li", "tr", "td", "th", "dd", "dt"):
+        if el.tail and not el.tail[0].isspace():
+            el.tail = " " + el.tail
+        if el.tag == "br" and not el.tail:
+            el.tail = " "
+        elif el.tag != "br" and el.text and not el.text[0].isspace():
+            el.text = " " + el.text
+
     # 1. Remove HTML comments
     comments = list(tree.xpath("//comment()"))
     for comment in comments:
