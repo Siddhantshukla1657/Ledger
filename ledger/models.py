@@ -40,6 +40,7 @@ _WARNING_CODE_MAP: dict[str, str] = {
     "injection_flag": "injection",
     "quoted_injection": "injection",
     "injection": "injection",
+    "unverified_notice": "injection",
     "truncated": "partial",
     "pages_skipped": "partial",
     "page_skipped": "partial",
@@ -62,6 +63,34 @@ def block_kind(block_type: str) -> str:
     if bt == "chart":
         return "chart"
     return "section"
+
+
+_FOCUS_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def focus_window(text: str, query: str, max_len: int) -> str:
+    """Return the part of `text` that best covers the query, not just its start."""
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    terms = {t for t in _FOCUS_WORD_RE.findall((query or "").lower()) if len(t) > 2}
+    low = cleaned.lower()
+    hits = [(m.start(), m.group(0)) for m in _FOCUS_WORD_RE.finditer(low) if m.group(0) in terms]
+    start = 0
+    if hits:
+        best = -1
+        for i, (pos, _) in enumerate(hits[:400]):
+            seen = {w for p, w in hits[i : i + 60] if p < pos + max_len - 60}
+            if len(seen) > best:
+                best, start = len(seen), pos
+        start = max(0, start - 40)
+        if start:
+            space = cleaned.find(" ", start)
+            start = space + 1 if 0 <= space < start + 40 else start
+    if start + max_len > len(cleaned):
+        start = max(0, len(cleaned) - max_len + 2)
+    piece = cleaned[start:]
+    return ("…" if start else "") + _trim_why(piece, max_len - 1)
 
 
 def estimate_tokens(text: str) -> int:
@@ -123,6 +152,11 @@ class Block:
     aliases: list[str] = field(default_factory=list)
     warnings: list[WarningItem] = field(default_factory=list)
     status: str = "current"  # current | superseded | conflict | flagged
+    table_id: int = -1  # rows of the same table share an id (>= 0)
+    cells: list[str] = field(default_factory=list)
+    caption: str = ""
+    is_ugc: bool = False  # inside a review/comment container
+    unverified_notice: bool = False  # "official" notice asserted by a reviewer
 
     def search_text(self) -> str:
         # Headings already contain their title in `text`; don't double-count via heading_path.
@@ -131,6 +165,7 @@ class Block:
         parts = [
             title_ctx,
             hp,
+            self.caption,
             " ".join(self.table_headers),
             self.text,
             " ".join(self.names),
@@ -167,15 +202,25 @@ class Block:
         score: float,
         trust: float | None = None,
         why: str | None = None,
+        query: str = "",
+        related: list["Block"] | None = None,
     ) -> dict[str, Any]:
         trust_val = max(0.0, min(1.0, float(trust if trust is not None else min(1.0, score / 5.0))))
         if why is None:
             parts = []
             if self.heading_path:
                 parts.append(" > ".join(self.heading_path[-2:]))
+            room = 298 - sum(len(p) + 3 for p in parts)
             if self.text:
-                parts.append(self.text)
+                parts.append(focus_window(self.text, query, max(120, room)))
             why = " — ".join(parts) if parts else "Matched query terms."
+            for rel in related or []:
+                if len(why) + len(rel.text) + 3 <= 300:
+                    why += " ; " + rel.text
+        snippet = focus_window(self.text, query, 1200)
+        for rel in related or []:
+            if len(snippet) + len(rel.text) <= 1800:
+                snippet += "\n" + rel.text
         return {
             "url": self.url,
             "title": self.title or self.url,
@@ -186,13 +231,13 @@ class Block:
             "type": self.block_type,
             "position": self.position,
             "heading_path": self.heading_path,
-            "snippet": self.text,
+            "snippet": snippet,
             "score": round(score, 4),
             "status": self.status,
             "version": self.version,
             "names": self.names,
             "aliases": self.aliases,
-            "links": [l.to_dict() for l in self.links],
+            "links": [l.to_dict() for l in self.links[:8]],
             "warnings": [w.to_dict() for w in self.warnings],
         }
 

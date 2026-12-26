@@ -79,7 +79,7 @@ class Settings:
             max_depth=int(os.environ.get("LEDGER_MAX_DEPTH", "3")),
             max_redirects=int(os.environ.get("LEDGER_MAX_REDIRECTS", "3")),
             request_timeout_s=float(os.environ.get("LEDGER_REQUEST_TIMEOUT_S", "18.0")),
-            fetch_timeout_s=float(os.environ.get("LEDGER_FETCH_TIMEOUT_S", "4.0")),
+            fetch_timeout_s=float(os.environ.get("LEDGER_FETCH_TIMEOUT_S", "8.0")),
             render_timeout_s=float(os.environ.get("LEDGER_RENDER_TIMEOUT_S", "6.0")),
             enable_js_render=os.environ.get("LEDGER_ENABLE_JS_RENDER", "1") != "0",
             role_header=os.environ.get("LEDGER_ROLE_HEADER", "X-Ledger-Role"),

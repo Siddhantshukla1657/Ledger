@@ -149,7 +149,9 @@ def needs_js_render(html: str) -> bool:
         return True
     if _DYNAMIC_CONTAINER_RE.search(html):
         return True
-    if _JS_FETCH_RE.search(html) and (vis_len < 600 or _JS_DOM_WRITE_RE.search(html)):
+    # A page that already ships thousands of words does not need a 6 s browser render
+    # just because one of its scripts calls fetch().
+    if _JS_FETCH_RE.search(html) and (vis_len < 600 or (vis_len < 4000 and _JS_DOM_WRITE_RE.search(html))):
         return True
     return False
 

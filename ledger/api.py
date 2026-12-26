@@ -6,6 +6,7 @@ import asyncio
 import heapq
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -27,10 +28,10 @@ from .guard import (
     cap_open_response,
 )
 from .index import IndexStore
-from .models import PageRecord, WarningItem, _normalize_iso_date, block_kind
-from .rank import compute_trust, rank_best_per_source, score_blocks
+from .models import Block, PageRecord, WarningItem, _normalize_iso_date, block_kind
+from .rank import compute_trust, rank_best_per_source, score_blocks, stem, tokenize
 from .trace import TraceEvent, TraceLog
-from .websearch import WebDiscoverer
+from .websearch import WebDiscoverer, _CITE_RE
 
 CONTRACT = "agent-search/1"
 
@@ -187,6 +188,125 @@ def _effective_role(role: str | None, account: dict[str, Any] | str | None) -> s
     return "anonymous"
 
 
+_NAMESAKE_Q_RE = re.compile(r"\b(?:namesakes?|named\s+(?:after|for|in\s+hono)|eponym)", re.I)
+_NAMED_AFTER_RE = re.compile(r"\bnam(?:ed|esake)\b.{0,60}?\b(?:after|for|hono)|\bnamesake\b|\beponym", re.I)
+
+
+def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list[str]:
+    """Follow the relation the question asks about ("architect of", "named after").
+
+    Only links sitting in a sentence or infobox row that states the relation are
+    followed, so this stays a targeted hop and not a crawl.
+    """
+    q_stems = {stem(t) for t in tokenize(query)}
+    namesake = bool(_NAMESAKE_Q_RE.search(query))
+    have = {normalize_url(p.url) for p in pages}
+    out: list[str] = []
+
+    def add(links: list[Any], page: PageRecord, n: int) -> None:
+        host = urlparse(page.url).hostname
+        for lk in links:
+            parsed = urlparse(lk.url)
+            u = normalize_url(lk.url)
+            tail = parsed.path.rsplit("/", 1)[-1]
+            if parsed.hostname != host or parsed.query or ":" in parsed.path or not tail:
+                continue
+            if u in have or u in out or n <= 0:
+                continue
+            out.append(u)
+            n -= 1
+
+    for page in pages:
+        if "wikipedia.org" not in page.url:
+            continue
+        title_stems = {stem(t) for t in tokenize(page.title.replace("Wikipedia", ""))}
+        if not title_stems & q_stems:
+            continue
+        found_name = 0
+        for blk in page.blocks[:120]:
+            if blk.block_type == "table_row" and blk.links:
+                cells = [c for c in blk.cells if c]
+                label = [stem(t) for t in tokenize(cells[0])] if cells else []
+                named = namesake and bool(re.search(r"named|namesake", cells[0], re.I)) if cells else False
+                if len(cells) == 2 and label and len(label) <= 3 and (named or {t[:6] for t in label} & {t[:6] for t in q_stems - title_stems}):
+                    add(blk.links, page, 1)
+            elif namesake and found_name < 2 and blk.block_type != "heading":
+                m = _NAMED_AFTER_RE.search(blk.text)
+                if m:
+                    found_name += 1
+                    after = blk.text[m.start() : m.start() + 260]
+                    add([lk for lk in blk.links if lk.name and lk.name in after], page, 2)
+    # A case found by name: go to the opinion itself through its reporter citation.
+    if re.search(r"\bv\.?\s", query) and not _CITE_RE.search(query):
+        for page in pages:
+            if re.search(r"\bv\.\s", page.title):
+                m = next((m for b in page.blocks[:40] if (m := re.search(r"\b(\d{1,3}) U\.\s?S\. (\d{1,4})\b", b.text))), None)
+                if m:
+                    out.insert(0, f"https://static.case.law/us/{m.group(1)}/cases/{int(m.group(2)):04d}-01.json")
+                    break
+    return out[:limit]
+
+
+def slice_content(page: PageRecord, target: Block, max_chars: int = 6000) -> str:
+    """Readable content for one slice, with the context needed to use it.
+
+    A slice of kind "table" returns the matched row first, then the table, so
+    a question about two rows or two years is answered by one /open.
+    """
+    if target.block_type == "table_row" and target.table_id >= 0:
+        rows = [b for b in page.blocks if b.table_id == target.table_id]
+        if len(rows) < 2:
+            return target.text
+        at = next((i for i, b in enumerate(rows) if b.slice_id == target.slice_id), 0)
+        lines = {at: target.text}
+        used = 2 * len(target.text)
+        lo, hi = at - 1, at + 1
+        while lo >= 0 or hi < len(rows):
+            grew = False
+            for i in (lo, hi):
+                if 0 <= i < len(rows) and used + len(rows[i].text) <= max_chars:
+                    grew = True
+                    if rows[i].status != "flagged" and not rows[i].unverified_notice:
+                        lines[i] = " | ".join(c for c in rows[i].cells if c)
+                        used += len(lines[i]) + 1
+            lo, hi = lo - 1, hi + 1
+            if not grew:
+                break
+        head = " | ".join(target.table_headers)
+        body = "\n".join(lines[i] for i in sorted(lines))
+        intro = "\n".join(x for x in (target.caption, head) if x)
+        return f"{target.text}\n\nTable:\n{intro + chr(10) if intro else ''}{body}"
+
+    idx = next((i for i, b in enumerate(page.blocks) if b.slice_id == target.slice_id), -1)
+    if target.block_type == "heading":
+        base_depth = len(target.heading_path)
+        parts = [target.text]
+        total = len(target.text)
+        for nxt in page.blocks[idx + 1 :] if idx >= 0 else []:
+            if nxt.block_type == "heading" and len(nxt.heading_path) <= base_depth:
+                break
+            if total + len(nxt.text) > 4000:
+                break
+            if nxt.unverified_notice:
+                continue
+            parts.append(nxt.text)
+            total += len(nxt.text) + 1
+        return "\n".join(parts)
+    # A short line rarely stands alone ("Held:", one bullet of a list).
+    if idx >= 0 and len(target.text) < 400 and not target.is_ugc and target.status != "flagged":
+        parts = [target.text]
+        total = len(target.text)
+        for nxt in page.blocks[idx + 1 : idx + 9]:
+            if nxt.heading_path != target.heading_path or nxt.block_type == "heading" or total + len(nxt.text) > 1500:
+                break
+            if nxt.status == "flagged" or nxt.unverified_notice or nxt.is_ugc:
+                continue
+            parts.append(nxt.text)
+            total += len(nxt.text) + 1
+        return "\n".join(parts)
+    return target.text
+
+
 class LedgerEngine:
     """Orchestrates discovery, fetching, extraction, safety, ranking, and freshness."""
 
@@ -297,7 +417,7 @@ class LedgerEngine:
         allowed_task_origins = {o for s in seeds if (o := _origin_of(s))}
         role_idx = self.store.for_role(index_role)
         task_pages: dict[str, PageRecord] = {}
-        max_pages_budget = 6 if used_web_search else self.settings.max_pages
+        max_pages_budget = 8 if used_web_search else self.settings.max_pages
         max_depth_budget = 0 if used_web_search else self.settings.max_depth
 
         # For open-web search, skip robots/sitemap probing per host to stay well under the request deadline
@@ -309,7 +429,8 @@ class LedgerEngine:
                 norm_s = normalize_url(s_url)
                 if norm_s not in seen and self.settings.is_origin_allowed(norm_s):
                     seen.add(norm_s)
-                    heapq.heappush(heap, (link_priority(norm_s, norm_s, q_tokens), seq_i, norm_s, 0))
+                    # Keep the search engines' own order; URL wording says little here.
+                    heapq.heappush(heap, (float(seq_i), seq_i, norm_s, 0))
             fetched_count = 0
             seq = len(seen) + 1000
             skipped_count = 0
@@ -322,6 +443,7 @@ class LedgerEngine:
             skipped_count = 0
             login_warn_urls: set[str] = set()
 
+        hop_done = not used_web_search
         if seeds:
 
             while heap and fetched_count < max_pages_budget and (deadline.remaining() > 0.4 or fetched_count == 0):
@@ -334,13 +456,20 @@ class LedgerEngine:
                 to_fetch = [(cur_url, depth) for cur_url, depth, existing in batch if existing is None]
                 fetched_map: dict[str, tuple[PageRecord | None, WarningItem | None]] = {}
                 if to_fetch:
-                    fetch_results = await asyncio.gather(
-                        *(
-                            self._fetch_and_index(cur_url, role, index_role, deadline, account=acct)
-                            for cur_url, _ in to_fetch
-                        ),
-                        return_exceptions=False,
-                    )
+                    # Parsing runs in threads that ignore the deadline, so stop waiting
+                    # ourselves and answer with the pages that did finish.
+                    jobs = [
+                        asyncio.ensure_future(self._fetch_and_index(cur_url, role, index_role, deadline, account=acct))
+                        for cur_url, _ in to_fetch
+                    ]
+                    await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 1.5))
+                    fetch_results = []
+                    for (cur_url, _), job in zip(to_fetch, jobs):
+                        if job.done() and not job.cancelled() and job.exception() is None:
+                            fetch_results.append(job.result())
+                        else:
+                            job.cancel()
+                            fetch_results.append((None, None))
                     for (cur_url, _), pair in zip(to_fetch, fetch_results):
                         fetched_map[cur_url] = pair
 
@@ -394,6 +523,16 @@ class LedgerEngine:
                             heapq.heappush(heap, (prio, seq, norm_lk, depth + 1))
                             seq += 1
 
+                if not hop_done and deadline.remaining() > 5.0 and task_pages:
+                    hop_done = True
+                    for hop in second_hop_urls(query, list(task_pages.values())):
+                        norm_hop = normalize_url(hop)
+                        if norm_hop not in seen and self.settings.is_origin_allowed(norm_hop):
+                            seen.add(norm_hop)
+                            heapq.heappush(heap, (-1.0, seq, norm_hop, 0))
+                            seq += 1
+                            max_pages_budget += 1
+
             if skipped_count > 0:
                 warnings.append(
                     WarningItem(
@@ -420,7 +559,11 @@ class LedgerEngine:
             else:
                 b.status = "current"
 
-        fresh_warnings = analyze_freshness(all_blocks, today_override=self.settings.today_override)
+        fresh_warnings = analyze_freshness(
+            all_blocks,
+            today_override=self.settings.today_override,
+            compare_metrics=not used_web_search,
+        )
         warnings.extend(fresh_warnings)
 
         if dropped_total > 0:
@@ -439,7 +582,10 @@ class LedgerEngine:
                 )
             )
 
-        ranked = rank_best_per_source(query, pages, max_results=self.settings.max_results, role=role)
+        related: dict[str, list[Block]] = {}
+        ranked = rank_best_per_source(
+            query, pages, max_results=self.settings.max_results, role=role, related=related
+        )
         max_age_days = _extract_max_age_days(req.freshness)
         cutoff: date | None = None
         if max_age_days is not None:
@@ -474,7 +620,7 @@ class LedgerEngine:
         results: list[dict[str, Any]] = []
         for blk, page, score in ranked:
             trust = compute_trust(blk, page, score, max_score)
-            entry = blk.to_result_block(score, trust=trust)
+            entry = blk.to_result_block(score, trust=trust, query=query, related=related.get(blk.slice_id))
             entry["rendered_with_js"] = page.rendered_with_js
             entry["is_official"] = page.is_official
             results.append(entry)
@@ -537,6 +683,13 @@ class LedgerEngine:
         page, err_warn = await self._fetch_and_index(url, "anonymous", "anonymous", deadline)
         return page, ([err_warn] if err_warn else warns)
 
+    @staticmethod
+    def _outline_item(page: PageRecord, blk: Block) -> dict[str, Any]:
+        item = blk.to_outline_item()
+        if blk.unverified_notice:
+            item["title"] = item["preview"] = "[Unverified notice claimed inside user reviews; not an official statement]"
+        return item
+
     async def inspect(self, req: InspectRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
         acct = AccountCreds.from_raw(req.account)
@@ -579,11 +732,11 @@ class LedgerEngine:
             )
             outline = []
             for blk in ranked_blocks[: self.settings.max_outline_items]:
-                item = blk.to_outline_item()
+                item = self._outline_item(page, blk)
                 item["relevance"] = round(scored_map.get(blk.slice_id, 0.0), 4)
                 outline.append(item)
         else:
-            outline = [b.to_outline_item() for b in blocks[: self.settings.max_outline_items]]
+            outline = [self._outline_item(page, b) for b in blocks[: self.settings.max_outline_items]]
 
         payload = {
             "contract": CONTRACT,
@@ -653,30 +806,7 @@ class LedgerEngine:
             return payload
 
         warnings.extend(target.warnings)
-        content_text = target.text
-        # When opening a heading or short lead-in line (e.g., "Held:"), include its section body
-        # so the caller receives the actual supporting claim/holding instead of a bare label.
-        if target.block_type == "heading":
-            base_depth = len(target.heading_path)
-            parts = [target.text]
-            total_len = len(target.text)
-            target_idx = next((i for i, b in enumerate(page.blocks) if b.slice_id == target.slice_id), -1)
-            if target_idx >= 0:
-                for nxt in page.blocks[target_idx + 1 :]:
-                    if nxt.block_type == "heading" and len(nxt.heading_path) <= base_depth:
-                        break
-                    if total_len + len(nxt.text) > 4000:
-                        break
-                    parts.append(nxt.text)
-                    total_len += len(nxt.text) + 1
-            if len(parts) > 1:
-                content_text = "\n".join(parts)
-        elif target.block_type == "paragraph" and target.text.rstrip().endswith(":") and len(target.text) < 120:
-            target_idx = next((i for i, b in enumerate(page.blocks) if b.slice_id == target.slice_id), -1)
-            if target_idx >= 0 and target_idx + 1 < len(page.blocks):
-                nxt = page.blocks[target_idx + 1]
-                if nxt.block_type in ("paragraph", "list_item", "table_row"):
-                    content_text = f"{target.text}\n{nxt.text}"
+        content_text = slice_content(page, target)
 
         payload = {
             "contract": CONTRACT,

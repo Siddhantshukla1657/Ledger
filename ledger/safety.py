@@ -324,6 +324,27 @@ def _hidden_reason(
     return None
 
 
+def _drop_node(node) -> None:
+    """Remove a node but keep the visible text that follows it.
+
+    lxml stores text after an element as that element's `.tail`, so a plain
+    parent.remove(node) silently deletes the visible words after every hidden
+    span, comment, <style> or <script>.
+    """
+    parent = node.getparent()
+    if parent is None:
+        return
+    tail = node.tail
+    if tail:
+        prev = node.getprevious()
+        if prev is not None:
+            prev.tail = (prev.tail or "") + tail
+        else:
+            parent.text = (parent.text or "") + tail
+        node.tail = None
+    parent.remove(node)
+
+
 def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
     """Remove comments, non-content tags, and hidden nodes in-place."""
     report = SafetyReport()
@@ -331,9 +352,8 @@ def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
     # 1. Remove HTML comments
     comments = list(tree.xpath("//comment()"))
     for comment in comments:
-        parent = comment.getparent()
-        if parent is not None:
-            parent.remove(comment)
+        if comment.getparent() is not None:
+            _drop_node(comment)
             report.record_drop("HTML comment removed.")
 
     # 2. Extract CSS-hidden selectors and interactive disclosure targets
@@ -344,11 +364,11 @@ def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
     def _walk(node: lxml_html.HtmlElement) -> None:
         for child in list(node):
             if not isinstance(child.tag, str):
-                node.remove(child)
+                _drop_node(child)
                 continue
             tag = child.tag.lower()
             if tag in _DROP_TAGS:
-                node.remove(child)
+                _drop_node(child)
                 continue
             reason = _hidden_reason(child, hidden_classes, hidden_ids)
             if reason:
@@ -356,7 +376,7 @@ def sanitize_tree(tree: lxml_html.HtmlElement) -> SafetyReport:
                     # Preserve tab/accordion content that has a visible control
                     _walk(child)
                     continue
-                node.remove(child)
+                _drop_node(child)
                 report.record_drop(reason)
                 continue
             _walk(child)

@@ -12,8 +12,8 @@ from urllib.parse import urljoin, urlparse
 from lxml import html as lxml_html
 
 from .config import Settings
-from .fresh import extract_date, extract_version, is_deprecated_text, is_future_date
-from .models import Block, LinkRef, PageRecord
+from .fresh import extract_date, extract_document_date, extract_version, is_deprecated_text, is_future_date
+from .models import Block, LinkRef, PageRecord, WarningItem
 from .safety import detect_command_like_text, sanitize_tree, strip_invisible_unicode
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -35,6 +35,17 @@ _OFFICIAL_MARKERS = (
     "/opinion", "/opinions", "/ruling", "/rulings", "/court", "/case",
     "/gov", ".gov", ".edu", "/manual", "/handbook", "/guide", "/kb/",
     "/help/", "/support/", "/faq", "/ferry", "/teams", "/schedule",
+)
+_UGC_ATTR_RE = re.compile(r"(?:^|[\s_-])(?:reviews?|comments?|testimonials?|ugc)(?:$|[\s_-])", re.I)
+_UGC_HEADING_RE = re.compile(
+    r"^\W*(?:(?:customer|user|buyer|verified|reader|product|top|recent|all|latest)\s+)*"
+    r"(?:reviews?|comments?|testimonials?|ratings?\s+(?:and|&)\s+reviews?)\b",
+    re.I,
+)
+_NOTICE_CLAIM_RE = re.compile(
+    r"\b(?:recall(?:ed|s)?|official\s+(?:notice|statement|announcement)|safety\s+(?:notice|alert|warning)"
+    r"|do\s+not\s+use|stop\s+using|return\s+immediately|on\s+behalf\s+of\s+the\s+(?:manufacturer|company))\b",
+    re.I,
 )
 _JSONLD_DATE_RE = re.compile(r'"date(?:Modified|Published)"\s*:\s*"([^"]+)"', re.IGNORECASE)
 
@@ -133,15 +144,58 @@ def _is_official_page(url: str, tree: lxml_html.HtmlElement, title: str) -> bool
     return True
 
 
-def _extract_table_grid(table: lxml_html.HtmlElement) -> tuple[list[str], list[tuple[str, lxml_html.HtmlElement]]]:
+_YEAR_CELL_RE = re.compile(r"^(?:fy\s*)?(?:19|20)\d{2}$", re.I)
+_PERIOD_CELL_RE = re.compile(
+    r"^(?:(?:as\s+of|at|(?:fiscal\s+)?years?\s+ended|(?:twelve|52|53)\s+(?:months|weeks)\s+ended)\s*)?"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s*(?:\d{1,2},?)?\s*)?(?:(?:19|20)\d{2})?$",
+    re.I,
+)
+_NUMBER_CELL_RE = re.compile(r"^[\s$€£(+\-−–]*\d[\d,]*(?:\.\d+)?\s*[%)]*(?:\[[^\]]*\])*$")
+
+
+def _is_period_cell(v: str) -> bool:
+    return bool(v and len(v) <= 40 and _PERIOD_CELL_RE.match(v))
+
+
+def _is_data_number(v: str) -> bool:
+    return bool(v and _NUMBER_CELL_RE.match(v) and not _YEAR_CELL_RE.match(v))
+
+
+def _is_header_continuation(row: list[str], prev: list[str]) -> bool:
+    """True for a second header line such as `| | 2023 | 2022`, never for a data row."""
+    filled = [(i, v) for i, v in enumerate(row) if v]
+    if not filled:
+        return False
+    rest = [v for i, v in filled if i > 0]
+    if not rest or not all(_is_period_cell(v) for v in rest):
+        return False
+    if not row[0]:
+        return True
+    # A labelled row of bare periods ("Years ended | 2023 | 2022") is only a
+    # header if the line above did not already name the periods.
+    return (
+        len(rest) >= 2
+        and not any(_is_period_cell(v) for v in prev[1:] if v)
+        and not any(v for v in prev[1:])
+    )
+
+
+def _extract_table_grid(
+    table: lxml_html.HtmlElement,
+) -> tuple[list[str], list[tuple[str, lxml_html.HtmlElement, list[str]]]]:
     """Expand rowspan/colspan cells and attach headers to every data row."""
-    rows = table.xpath(".//tr")
+    # Skip rows that belong to a table nested inside a cell of this one.
+    rows = [
+        tr for tr in table.xpath(".//tr")
+        if next((x for x in tr.iterancestors("table")), None) is table
+    ]
     if not rows:
         return [], []
 
     grid: list[list[str]] = []
     row_els: list[lxml_html.HtmlElement] = []
     row_is_header: list[bool] = []
+    row_has_label: list[bool] = []  # <th>label</th><td>value</td> rows are data
     pending: dict[tuple[int, int], str] = {}
 
     max_cols = 0
@@ -184,17 +238,19 @@ def _extract_table_grid(table: lxml_html.HtmlElement) -> tuple[list[str], list[t
         grid.append(row_vals)
         row_els.append(tr)
         row_is_header.append(is_hdr)
+        row_has_label.append(not is_hdr and cells[0].tag.lower() == "th")
 
     if not grid:
         return [], []
 
     # Drop completely empty rows (common spacer rows in SEC 10-K tables)
-    non_empty_rows = [(r, el, ih) for r, el, ih in zip(grid, row_els, row_is_header) if any(v for v in r)]
+    non_empty_rows = [t for t in zip(grid, row_els, row_is_header, row_has_label) if any(v for v in t[0])]
     if not non_empty_rows:
         return [], []
-    grid = [r for r, _, _ in non_empty_rows]
-    row_els = [el for _, el, _ in non_empty_rows]
-    row_is_header = [ih for _, _, ih in non_empty_rows]
+    grid = [t[0] for t in non_empty_rows]
+    row_els = [t[1] for t in non_empty_rows]
+    row_is_header = [t[2] for t in non_empty_rows]
+    row_has_label = [t[3] for t in non_empty_rows]
 
     # Pad rows and collapse standalone currency cells ("$" followed by numeric cell)
     padded: list[list[str]] = []
@@ -229,60 +285,58 @@ def _extract_table_grid(table: lxml_html.HtmlElement) -> tuple[list[str], list[t
         else:
             break
 
-    def _looks_like_date_header(row_vals: list[str]) -> bool:
-        joined = " ".join(v for v in row_vals if v)
-        if not joined:
-            return False
-        if re.search(r"\b(?:19|20)\d{2}\b", joined) and not re.search(r"\$\s*\d|,\d{3}", joined):
-            return True
-        if re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b", joined, re.I) and not re.search(r",\d{3}", joined):
-            return True
-        return False
-
     headers: list[str] = []
     data_start = hdr_start
-    if hdr_start < len(grid) and row_is_header[hdr_start]:
-        hdr_rows = [grid[hdr_start]]
+    first = grid[hdr_start] if hdr_start < len(grid) else []
+    has_header = False
+    if hdr_start < len(grid):
+        if row_is_header[hdr_start]:
+            has_header = True
+        elif len(grid) > hdr_start + 1 and not row_has_label[hdr_start]:
+            # Plain <td> first row: a header only if it carries no figures.
+            has_header = not any(_is_data_number(v) for v in first)
+
+    if has_header:
+        hdr_rows = [first]
         data_start = hdr_start + 1
-        while data_start < len(grid) and data_start < hdr_start + 3 and (row_is_header[data_start] or _looks_like_date_header(grid[data_start])):
+        while (
+            data_start < len(grid)
+            and data_start < hdr_start + 3
+            and (row_is_header[data_start] or _is_header_continuation(grid[data_start], hdr_rows[-1]))
+        ):
+            # A lone full-width <th> further down is a section label, not a header line.
+            if row_is_header[data_start] and len({v for v in grid[data_start] if v}) == 1 and max_cols > 1:
+                break
             hdr_rows.append(grid[data_start])
             data_start += 1
+        # A single full-width title ("Simon Fraser") names the table, not its columns.
+        titles = [hr for hr in hdr_rows if max_cols > 1 and len({v for v in hr if v}) == 1 and sum(1 for v in hr if v) > 1]
+        hdr_rows = [hr for hr in hdr_rows if hr not in titles]
         for c in range(max_cols):
             parts: list[str] = []
             for hr in hdr_rows:
                 val = hr[c] if c < len(hr) else ""
                 if val and val not in parts:
                     parts.append(val)
-            headers.append(" ".join(parts) or f"Column {c + 1}")
-    elif len(grid) > hdr_start + 1:
-        hdr_rows = [grid[hdr_start]]
-        data_start = hdr_start + 1
-        while data_start < len(grid) and data_start < hdr_start + 3 and _looks_like_date_header(grid[data_start]):
-            hdr_rows.append(grid[data_start])
-            data_start += 1
-        for c in range(max_cols):
-            parts = []
-            for hr in hdr_rows:
-                val = hr[c] if c < len(hr) else ""
-                if val and val not in parts:
-                    parts.append(val)
-            headers.append(" ".join(parts) or f"Column {c + 1}")
+            headers.append(" ".join(parts))
     else:
-        headers = [f"Column {i + 1}" for i in range(max_cols)]
+        headers = ["" for _ in range(max_cols)]
 
-    row_texts: list[tuple[str, lxml_html.HtmlElement]] = []
+    row_texts: list[tuple[str, lxml_html.HtmlElement, list[str]]] = []
     for idx in range(data_start, len(grid)):
         vals = grid[idx]
-        pairs = []
+        pairs: list[str] = []
+        prev_val = None
         for col_i, val in enumerate(vals):
-            if not val:
+            if not val or val == prev_val and row_els[idx].xpath("./*[@colspan]"):
                 continue
-            hdr = headers[col_i] if col_i < len(headers) else f"Column {col_i + 1}"
-            pairs.append(f"{hdr}: {val}")
+            prev_val = val
+            hdr = headers[col_i] if col_i < len(headers) else ""
+            pairs.append(f"{hdr}: {val}" if hdr and hdr != val else val)
         if pairs:
             if unit_banner:
                 pairs.append(unit_banner)
-            row_texts.append((" | ".join(pairs), row_els[idx]))
+            row_texts.append((" | ".join(pairs), row_els[idx], [v for v in vals]))
 
     return headers, row_texts
 
@@ -298,7 +352,9 @@ def extract_page(
     """Parse HTML, sanitize hidden/unsafe nodes, and produce ordered blocks."""
     try:
         html_bytes = (raw_html or "<html><body></body></html>").encode("utf-8", errors="replace")
-        tree = lxml_html.fromstring(html_bytes, parser=lxml_html.HTMLParser(encoding="utf-8"))
+        # document_fromstring always yields <html><body>; fromstring() can return a bare
+        # <table> for small pages, and the walker then misses the table itself.
+        tree = lxml_html.document_fromstring(html_bytes, parser=lxml_html.HTMLParser(encoding="utf-8"))
     except Exception:
         tree = lxml_html.fromstring("<html><body></body></html>")
 
@@ -346,6 +402,12 @@ def extract_page(
     heading_stack: list[tuple[int, str]] = []
     occ_counter: dict[str, int] = defaultdict(int)
     pos = 0
+    table_seq = 0
+    ugc_depth = 0
+
+    def _ugc_el(node: lxml_html.HtmlElement) -> bool:
+        attrs = f"{node.get('class') or ''} {node.get('id') or ''} {node.get('itemprop') or ''}"
+        return bool(attrs.strip() and _UGC_ATTR_RE.search(attrs))
 
     def current_heading_path() -> list[str]:
         return [h for _, h in heading_stack]
@@ -356,6 +418,9 @@ def extract_page(
         el: lxml_html.HtmlElement,
         table_headers: list[str] | None = None,
         link_override: list[LinkRef] | None = None,
+        table_id: int = -1,
+        cells: list[str] | None = None,
+        caption: str = "",
     ) -> None:
         nonlocal pos
         norm = normalize_text(text)
@@ -377,13 +442,26 @@ def extract_page(
         names, aliases = _extract_names_and_aliases(norm, links, hpath)
         blk_date = extract_date(norm, settings.today_override) or page_date
         blk_version = extract_version(norm) or page_version
-        blk_dep = is_deprecated_text(norm) or is_deprecated_text(" ".join(hpath))
+        # Judge a table row by its own cells: an "End of life" column header
+        # must not mark every release in the table as outdated. Long prose that
+        # merely mentions an old version is not itself outdated either.
+        dep_text = " ".join(cells) if cells is not None else norm
+        blk_dep = (len(dep_text) <= 400 and is_deprecated_text(dep_text)) or any(is_deprecated_text(h) for h in hpath[1:])
         blk_future = is_future_date(blk_date, settings.today_override)
 
         warnings = detect_command_like_text(norm)
         status = "flagged" if warnings else "current"
         if blk_dep and status == "current":
             status = "superseded"
+        is_ugc = ugc_depth > 0 or _ugc_el(el) or any(_UGC_HEADING_RE.match(h) for h in hpath)
+        fake_notice = is_ugc and block_type != "heading" and bool(_NOTICE_CLAIM_RE.search(norm))
+        if fake_notice:
+            warnings.append(
+                WarningItem(
+                    kind="unverified_notice",
+                    detail="A notice or recall claim appears only inside user reviews; it is not an official statement.",
+                )
+            )
 
         blocks.append(
             Block(
@@ -406,6 +484,11 @@ def extract_page(
                 aliases=aliases,
                 warnings=warnings,
                 status=status,
+                table_id=table_id,
+                cells=cells or [],
+                caption=caption,
+                is_ugc=is_ugc,
+                unverified_notice=fake_notice,
             )
         )
         pos += 1
@@ -420,6 +503,18 @@ def extract_page(
                 all_outbound.append(lk)
 
     def walk(node: lxml_html.HtmlElement) -> None:
+        nonlocal ugc_depth
+        entered = _ugc_el(node) and node is not root
+        if entered:
+            ugc_depth += 1
+        try:
+            _walk_children(node)
+        finally:
+            if entered:
+                ugc_depth -= 1
+
+    def _walk_children(node: lxml_html.HtmlElement) -> None:
+        nonlocal table_seq
         direct_chunks: list[str] = []
         direct_links: list[LinkRef] = []
 
@@ -481,8 +576,15 @@ def extract_page(
                 if inferred_title:
                     heading_stack.append((2, inferred_title))
                 headers, row_items = _extract_table_grid(child)
-                for row_text, tr_el in row_items:
-                    add_block("table_row", row_text, tr_el, table_headers=headers)
+                cap_nodes = child.xpath("./caption")
+                caption = normalize_text(cap_nodes[0].text_content())[:200] if cap_nodes else ""
+                shown_headers = [h for h in headers if h]
+                for row_text, tr_el, row_cells in row_items:
+                    add_block(
+                        "table_row", row_text, tr_el, table_headers=shown_headers,
+                        table_id=table_seq, cells=row_cells, caption=caption,
+                    )
+                table_seq += 1
                 if inferred_title:
                     heading_stack.pop()
             elif tag == "pre":
@@ -671,6 +773,21 @@ def extract_pdf(
     )
 
 
+def _split_long_text(text: str, max_len: int = 1500) -> list[str]:
+    """Split opinion text into paragraphs, and oversized paragraphs at sentence ends."""
+    out: list[str] = []
+    for para in re.split(r"\n\s*\n+|\n(?=[A-Z0-9\"“])", text or ""):
+        cleaned = normalize_text(para)
+        while len(cleaned) > max_len:
+            cut = max(cleaned.rfind(". ", 0, max_len), cleaned.rfind("; ", 0, max_len))
+            cut = cut + 1 if cut > max_len // 3 else max_len
+            out.append(cleaned[:cut].strip())
+            cleaned = cleaned[cut:].strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
 def extract_json_document(
     url: str,
     final_url: str,
@@ -696,12 +813,14 @@ def extract_json_document(
         )
         if name or cites:
             title = f"{name} ({cites})".strip(" ()") if cites else name
-        page_date = extract_date(str(data.get("decision_date") or ""), settings.today_override)
+        page_date = extract_document_date(str(data.get("decision_date") or ""), settings.today_override)
         cb = data.get("casebody")
+        if isinstance(cb, dict) and isinstance(cb.get("data"), dict):
+            cb = cb["data"]
         if isinstance(cb, dict):
-            head_matter = normalize_text(str(cb.get("head_matter") or ""))
-            if head_matter:
-                paragraphs.append((head_matter, ["Head Matter"]))
+            # One block per syllabus paragraph; a single 50 KB block cannot be ranked or returned.
+            for para in _split_long_text(str(cb.get("head_matter") or "")):
+                paragraphs.append((para, ["Head Matter"]))
             for op in cb.get("opinions") or []:
                 if not isinstance(op, dict):
                     continue
@@ -709,9 +828,8 @@ def extract_json_document(
                 author = str(op.get("author") or "").strip()
                 hp = [f"{op_type} ({author})" if author else op_type]
                 op_text = str(op.get("text") or "")
-                for para in re.split(r"\n\s*\n+|\n(?=[A-Z0-9])", op_text):
-                    cleaned = normalize_text(para)
-                    if cleaned and len(cleaned) >= 15:
+                for cleaned in _split_long_text(op_text):
+                    if len(cleaned) >= 15:
                         paragraphs.append((cleaned, hp))
         if not paragraphs:
             text_fallback = normalize_text(json.dumps(data, ensure_ascii=False))

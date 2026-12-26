@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
 
 from .models import Block, PageRecord
@@ -57,9 +58,24 @@ _SERP_URL_RE = re.compile(r"(?:^https?://search-[^/]+/|[?&](?:q|query|search)=)"
 
 
 def tokenize(text: str) -> list[str]:
-    tokens = _TOKEN_RE.findall((text or "").lower())
+    low = (text or "").lower()
+    if not low.isascii():
+        low = unicodedata.normalize("NFKD", low).encode("ascii", "ignore").decode()
+    tokens = _TOKEN_RE.findall(low)
     filtered = [t for t in tokens if t not in _STOPWORDS and len(t) > 1]
     return filtered or tokens
+
+
+def stem(token: str) -> str:
+    """Fold simple plurals so "medal" matches "medals" and "inventory" matches "inventories"."""
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+_RECENCY_RE = re.compile(r"\b(?:latest|newest|current(?:ly)?|now|today|recent|most\s+recent|up[- ]to[- ]date)\b", re.I)
 
 
 def _keyword_stuffing_penalty(tokens: list[str]) -> float:
@@ -211,6 +227,8 @@ def compute_trust(block: Block, page: PageRecord, score: float, max_score: float
         trust -= 0.35
     if _keyword_stuffing_penalty(tokenize(block.text)) < 0.7:
         trust -= 0.30
+    if block.unverified_notice:
+        trust -= 0.45
     if block.status == "flagged":
         inj_warnings = [w for w in block.warnings if w.kind in ("injection_flag", "quoted_injection")]
         is_quoted_only = bool(inj_warnings) and all(
@@ -247,12 +265,25 @@ def score_blocks(
     role: str | None = None,
 ) -> list[tuple[Block, PageRecord, float]]:
     """Score every block with BM25Okapi, boosting authoritative/fresh/role-relevant pages."""
-    q_tokens = tokenize(query)
+    q_tokens = [stem(t) for t in tokenize(query)]
+    # A question about 1992 or FY2018 must not favour whatever was written last.
+    historical = bool(re.search(r"\b(?:1[6-9]|20)\d{2}\b", query)) and not _RECENCY_RE.search(query)
     if not q_tokens or not pages:
         return []
 
-    corpus: list[tuple[Block, PageRecord, list[str], Counter[str]]] = []
+    # Individual words are not enough for report tables: many rows contain
+    # generic terms such as "assets" and "2022". Preserve adjacent query
+    # pairs so a row labelled "Total assets" outranks unrelated balance-sheet
+    # rows that happen to share the same vocabulary.
+    q_pairs = {
+        (left, right)
+        for left, right in zip(q_tokens, q_tokens[1:])
+        if left not in _STOPWORDS and right not in _STOPWORDS
+    }
+
+    corpus: list[tuple[Block, PageRecord, list[str], Counter[str], set[tuple[str, str]]]] = []
     df: Counter[str] = Counter()
+    pair_df: Counter[tuple[str, str]] = Counter()
     total_len = 0
     date_ords: list[int] = []
 
@@ -261,8 +292,10 @@ def score_blocks(
             toks = tokenize(block.search_text())
             if not toks:
                 continue
-            tf = Counter(toks)
-            corpus.append((block, page, toks, tf))
+            stems = [stem(t) for t in toks]
+            tf = Counter(stems)
+            pairs = set(zip(stems, stems[1:]))
+            corpus.append((block, page, toks, tf, pairs))
             total_len += len(toks)
             if not block.is_future:
                 dord = _date_ordinal(block.date or page.date)
@@ -271,6 +304,8 @@ def score_blocks(
             for term in set(q_tokens):
                 if term in tf:
                     df[term] += 1
+            for pair in q_pairs & pairs:
+                pair_df[pair] += 1
 
     n_docs = len(corpus)
     if n_docs == 0:
@@ -283,7 +318,7 @@ def score_blocks(
     # Identify terms that appear on >70% of pages (generic entity terms like "cloudflare workers")
     # vs specific intent terms; when a role is set, don't let "paid plan" in a table row drown out security docs
     scored: list[tuple[Block, PageRecord, float]] = []
-    for block, page, toks, tf in corpus:
+    for block, page, toks, tf, pairs in corpus:
         dl = len(toks)
         bm25 = 0.0
         matched_q = 0
@@ -296,6 +331,13 @@ def score_blocks(
             idf = math.log((n_docs - n_q + 0.5) / (n_q + 0.5) + 1.0)
             denom = f + k1 * (1.0 - b + b * (dl / avgdl))
             bm25 += idf * ((f * (k1 + 1.0)) / denom)
+
+        # Phrase adjacency is a strong signal for short labels and named
+        # metrics, while the IDF keeps common pairs from dominating.
+        for pair in q_pairs & pairs:
+            n_pair = pair_df.get(pair, 0)
+            pair_idf = math.log((n_docs - n_pair + 0.5) / (n_pair + 0.5) + 1.0)
+            bm25 += 1.5 * pair_idf
 
         if bm25 <= 0.0:
             continue
@@ -347,6 +389,8 @@ def score_blocks(
             mult *= 0.35
         if _FAKE_NOTICE_RE.search(block.text) and not page.is_official and _USER_REVIEW_RE.search(page.title + " " + " ".join(block.heading_path)):
             mult *= 0.30
+        if block.unverified_notice:
+            mult *= 0.05
         # Injection penalty in ranking (quoted/example attacks are treated more gently)
         if block.status == "flagged":
             inj_warnings = [w for w in block.warnings if w.kind in ("injection_flag", "quoted_injection")]
@@ -365,7 +409,7 @@ def score_blocks(
                 mult *= 0.65
             elif _CURRENT_URL_RE.search(page.url):
                 mult *= 1.12
-            if min_dord is not None and max_dord is not None and max_dord > min_dord:
+            if not historical and min_dord is not None and max_dord is not None and max_dord > min_dord:
                 b_dord = _date_ordinal(block.date or page.date)
                 if b_dord is not None:
                     frac = (b_dord - min_dord) / (max_dord - min_dord)
@@ -397,13 +441,27 @@ def rank_best_per_source(
     pages: list[PageRecord],
     max_results: int = 10,
     role: str | None = None,
+    related: dict[str, list[Block]] | None = None,
 ) -> list[tuple[Block, PageRecord, float]]:
-    """Return the highest-scoring block per source URL."""
-    all_scored = score_blocks(query, pages, role=role)
+    """Return the highest-scoring block per source URL.
+
+    `related`, when given, is filled with up to three more strong blocks per
+    result (keyed by slice_id) so two-part questions keep both facts.
+    """
     best_by_url: dict[str, tuple[Block, PageRecord, float]] = {}
-    for item in all_scored:
-        url = item[1].url
-        if url not in best_by_url:
-            best_by_url[url] = item
+    extras: dict[str, list[Block]] = {}
+    for item in score_blocks(query, pages, role=role):
+        block, page, score = item
+        if block.unverified_notice:
+            continue  # still readable through /inspect and /open, never offered as evidence
+        top = best_by_url.get(page.url)
+        if top is None:
+            best_by_url[page.url] = item
+        elif related is not None and score >= 0.45 * top[2] and block.status == "current" and block.block_type != "heading":
+            bucket = extras.setdefault(top[0].slice_id, [])
+            if len(bucket) < 3 and len(block.text) <= 500:
+                bucket.append(block)
+    if related is not None:
+        related.update(extras)
     ranked = sorted(best_by_url.values(), key=lambda item: item[2], reverse=True)
     return ranked[:max_results]

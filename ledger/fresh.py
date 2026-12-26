@@ -24,7 +24,7 @@ _MONTH_MAP = {
     "dec": 12, "december": 12,
 }
 _LONG_DATE_RE = re.compile(
-    r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\s+(\d{1,2}),?\s+(20\d{2})\b",
+    r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\.?\s+(\d{1,2}),?\s+(20\d{2})\b",
     re.IGNORECASE,
 )
 _DMY_DATE_RE = re.compile(
@@ -38,7 +38,12 @@ _MONTH_YEAR_RE = re.compile(
 _YEAR_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])\b")
 _VERSION_RE = re.compile(r"\b(?:version\s*|v)(\d+(?:\.\d+){0,2})\b", re.IGNORECASE)
 _DEPRECATED_RE = re.compile(
-    r"\b(?:deprecated|superseded|legacy|obsolete|outdated|replaced by|no longer valid|no longer available|archived|retired|discontinued|end[- ]of[- ]life|eol|prior version|old version|previous version)\b",
+    r"\b(?:deprecated|superseded|obsolete|outdated|no longer valid|no longer available|discontinued|end[- ]of[- ]life|eol|prior version|old version|previous version)\b"
+    # Everyday words only count when they describe a document/product, so
+    # "he retired in 2004" or "replaced by a substitute" is not "outdated".
+    r"|\b(?:legacy|archived|retired)\s+(?:version|api|plan|page|docs?|documents?|documentation|policy|release|feature|endpoint|notice|limits?|pricing)\b"
+    r"|\b(?:this|version|api|plan|page|document|policy|release|feature|endpoint|notice|limit)\s+(?:is|was|has been|have been)\s+(?:now\s+)?(?:archived|retired|replaced by)\b"
+    r"|^\W*(?:legacy|archived|retired)\b",
     re.I,
 )
 _AMENDED_RE = re.compile(
@@ -50,6 +55,23 @@ _KEY_VALUE_RE = re.compile(
     r"\b(limit|quota|rate limit|price|cost|fee|fine|penalty|seats?|users?|timeout|retries|max|minimum|min|maximum|fare|schedule|plan|window|size|storage|bandwidth|deadline|days?|hours?|minutes?|seconds?|version|uptime|sla|discount|rate|cap|threshold)\b[^0-9]{0,24}(\$?\d+(?:[.,]\d+)?)",
     re.IGNORECASE,
 )
+
+
+_HISTORIC_DATE_RES = (
+    re.compile(r"\b(1[6-9]\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b"),
+    re.compile(r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\.?\s+(\d{1,2}),?\s+(1[6-9]\d{2})\b", re.I),
+)
+
+
+def extract_document_date(text: str, today_override: str | None = None) -> str | None:
+    """Date of a document that may predate 2000 (e.g. a 1954 court decision)."""
+    m = _HISTORIC_DATE_RES[0].search(text or "")
+    if m:
+        return m.group(0)
+    m = _HISTORIC_DATE_RES[1].search(text or "")
+    if m and 1 <= int(m.group(2)) <= 31:
+        return f"{int(m.group(3)):04d}-{_MONTH_MAP[m.group(1).lower()]:02d}-{int(m.group(2)):02d}"
+    return extract_date(text, today_override)
 
 
 def extract_all_dates(text: str) -> list[str]:
@@ -167,6 +189,7 @@ def _extract_claims(block: Block) -> list[tuple[str, str]]:
 def analyze_freshness(
     blocks: list[Block],
     today_override: str | None = None,
+    compare_metrics: bool = True,
 ) -> list[WarningItem]:
     """Annotate blocks as current, superseded, conflict, or future-dated in place."""
     if not blocks:
@@ -186,6 +209,11 @@ def analyze_freshness(
                 b.warnings.append(WarningItem(kind="future_dated", detail=msg))
             continue
         active_blocks.append(b)
+
+    # On the open web, two pages that both contain "30 days" are not versions of
+    # the same policy, so value comparison is only meaningful inside one site.
+    if not compare_metrics:
+        return global_warnings
 
     # Group blocks that make numeric claims about the same metric key
     by_metric: dict[str, list[tuple[Block, str]]] = {}
