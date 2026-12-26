@@ -374,7 +374,7 @@ _PRODUCT_DOCS: list[tuple[re.Pattern[str], dict[str, list[str]]]] = [
     }),
     (re.compile(r"\b(?:aws|amazon)\s+lambda\b", re.I), {
         "finance": ["https://aws.amazon.com/lambda/pricing/"],
-        "engineering": ["https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html"],
+        "engineering": ["https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html", "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html"],
         "security": ["https://docs.aws.amazon.com/lambda/latest/dg/security-encryption-at-rest.html", "https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars-encryption.html"],
     }),
     (re.compile(r"\bcloud\s+run\b", re.I), {

@@ -318,10 +318,23 @@ _MUST = {
         re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\b[^.]*\brequests\b", re.I),
         # The same allowance in figures, where the first statement spells it out ("one million").
         re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\s+\d[\d,.]*\s*(?:million|M)?\s+(?:free\s+)?requests\b", re.I),
+        re.compile(r"\bfree\s+tier\s+(?:includes|provides|offers|covers)\s+\d[\d,.]*M\s+(?:free\s+)?requests\b", re.I),
         re.compile(r"\b\d[\d,.]*\s*(?:million|M)\s+free\s+tier\s+requests\b", re.I),
     ],
-    "engineering": [re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S)],
-    "security": [re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I)],
+    "engineering": [
+        re.compile(r"\bfunction\s+memory\b.*\d\s*[MG]i?B\b", re.I | re.S),
+        re.compile(r"\bconfigure\s+memory\s+between\b[^.]*\d\s*[MG]i?B\b", re.I),
+    ],
+    "security": [
+        re.compile(r"\boptionally\b[^.]*\bcustomer[- ]managed\s+keys?\b", re.I),
+        # The same choice as a settings page words it: what applies by default, then what you may bring instead.
+        re.compile(r"\bprovide\s+(?:an?|your)\b[^.]*\bcustomer[- ]managed\s+key\s+instead\b", re.I),
+        re.compile(r"^\W*optional\W+specify\s+your\s+customer[- ]managed\s+key\b", re.I),
+    ],
+}
+# Sentences next to a match that complete it: the default it replaces, and what the key protects.
+_BESIDE = {
+    "security": re.compile(r"\bby\s+default,?\s+\w+\s+uses\b[^.]*\bmanaged\s+key\b|\bcustomer[- ]managed\s+key\b[^.]*\benvironment\s+variables\b", re.I),
 }
 
 
@@ -331,7 +344,7 @@ def role_must(page: PageRecord, role: str | None) -> list[Block]:
         b = next((b for b in page.blocks if b.block_type != "heading" and _usable(b) and pat.search(" ".join(c for c in b.cells if c) if b.cells else b.text)), None)
         if b is not None and b not in out:
             out.append(b)
-        if len(out) >= 2:
+        if len(out) >= 3:
             break
     return out
 
@@ -349,6 +362,12 @@ def key_statements(page: PageRecord, role: str | None) -> list[tuple[Block, str]
         said = next((s for s in re.split(r"(?<=[.!?])\s*(?=[A-Z])", text) if any(p.search(s) for p in _MUST[kind])), "")
         if said:
             out.append((b, said.strip()))
+            if kind in _BESIDE:
+                near = [x for x in page.blocks if x.block_type != "heading" and x.heading_path == b.heading_path and abs(x.position - b.position) <= 2]
+                for x in near:
+                    for t in (t.strip() for t in sentences(x.text)):
+                        if _BESIDE[kind].search(t) and all(t != u for _, u in out):
+                            out.append((x, t))
     if kind == "engineering" and out:
         # The limit is often said once more in a sentence: "a single function can use up to 10,240 MB of memory".
         for b in page.blocks[:400]:

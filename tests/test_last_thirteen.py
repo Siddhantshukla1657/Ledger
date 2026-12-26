@@ -356,3 +356,29 @@ def test_lambda_first_slice_holds_the_fact_and_no_look_alike():
     assert "free tier provides 1 million requests per month" in text
     why, text = seen["engineering"]
     assert "10,240 MB" in why and "function can use up to 10,240 MB of memory" in text and "1,769" not in text and "800 GB" not in text, text
+
+
+def test_lambda_pages_open_on_the_fact_each_reader_asks_for():
+    base = "https://docs.aws.amazon.com/lambda/latest/dg/"
+    env = ("<title>Securing Lambda environment variables - AWS Lambda</title><body><h1>Securing Lambda environment variables</h1><h6>Security at rest</h6>"
+           "<p>Lambda always provides server-side encryption at rest with an AWS KMS key. By default, Lambda uses an AWS managed key. If this default behavior suits your workflow, you don't need to set up anything else.</p>"
+           "<p>If you prefer, you can provide an AWS KMS customer managed key instead. When you use a customer managed key, only users in your account with access to the KMS key can view or manage environment variables on the function.</p>"
+           "<ol><li><p>(Optional) Specify your customer managed key for encryption at rest.</p></li></ol></body>")
+    rest = "<title>Data encryption at rest for AWS Lambda - AWS Lambda</title><body><h1>Data encryption at rest for AWS Lambda</h1><p>You can optionally configure Lambda to use a customer managed key to encrypt your environment variables.</p></body>"
+    limits = "<title>Lambda quotas - AWS Lambda</title><body><h1>Lambda quotas</h1><table><tr><th>Resource</th><th>Quota</th></tr><tr><td>Function memory allocation</td><td>128 MB to 10,240 MB, in 1-MB increments.</td></tr><tr><td>Function timeout</td><td>1,800 seconds</td></tr></table></body>"
+    memory = "<title>Configure Lambda Event Function memory - AWS Lambda</title><body><h1>Configure Lambda Event Function memory</h1><p>You can configure memory between 128 MB and 10,240 MB in 1-MB increments.</p></body>"
+    q = "AWS Lambda launch review"
+    c, _ = app_with({base + "configuration-envvars-encryption.html": env, base + "security-encryption-at-rest.html": rest, base + "gettingstarted-limits.html": limits, base + "configuration-memory.html": memory})
+
+    def first_slices(role):
+        got = post(c, "/find", query=q, role=role, freshness=None)["results"]
+        return got, [post(c, "/open", url=r["url"], slice_id=post(c, "/inspect", url=r["url"], query=q)["outline"][0]["slice_id"])["content"] for r in got]
+
+    got, text = first_slices("security")
+    assert [r["url"].rsplit("/", 1)[1] for r in got] == ["security-encryption-at-rest.html", "configuration-envvars-encryption.html"]
+    assert "customer managed key instead" in got[1]["why"] and "environment variables" in got[1]["why"] and len(got[1]["why"]) <= 300
+    assert "By default, Lambda uses an AWS managed key" in text[1] and "(Optional) Specify your customer managed key" in text[1] and "environment variables on the function" in text[1]
+    assert "optionally configure Lambda to use a customer managed key to encrypt your environment variables" in text[0]
+    got, text = first_slices("engineering")
+    assert [r["url"].rsplit("/", 1)[1] for r in got] == ["configuration-memory.html", "gettingstarted-limits.html"]
+    assert "Function memory allocation | 128 MB to 10,240 MB" in text[1] and "between 128 MB and 10,240 MB" in text[0]

@@ -769,6 +769,9 @@ class LedgerEngine:
                     ranked = [it for it in ranked if craft <= {stem(t) for t in tokenize(it[1].title)}]
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
+            for _, page, _ in ranked[1:]:
+                if role_must(page, role):  # a second page stating the same fact opens on that fact too
+                    self._role_hint[normalize_url(page.url)] = role
         # When a question names a table row, keep only sources that show that row,
         # and a second source only if it agrees with the first.
         exact: dict[str, ExactRows] = {}
@@ -864,14 +867,16 @@ class LedgerEngine:
             elif used_web_search and "wikipedia.org" in page.url and not re.search(r"\b(?:nobel|laureates?)\b", query, re.I) and (said := key_fact(page, query)):
                 slim["why"] = _trim_why(said, 300)
             elif used_web_search and (must := key_statements(page, role)):
-                slim["why"] = _trim_why(in_figures(must[0][1]) if role_class(role) == "finance" else must[0][1], 300)
+                slim["why"] = _trim_why(in_figures(must[0][1]) if role_class(role) == "finance" else " ".join(t for _, t in must) if role_class(role) == "security" else must[0][1], 300)
             if results:
                 if used_web_search and not re.search(r"\b(?:nobel|laureates?|architects?|design\w*)\b", query, re.I):
                     self._also.add((normalize_url(page.url), " ".join(query.split())))
                 slim["trust"] = min(slim["trust"], results[-1]["trust"])  # trust follows rank
             results.append(slim)
         if results and used_web_search and ranked and role_must(ranked[0][1], role):
-            results = results[:1]  # the product's own page states what this reader asks: one page is enough
+            # The product's own pages that state what this reader asks are enough.
+            stated = {page.url for _, page, _ in ranked if role_must(page, role)}
+            results = [r for r in results if r["url"] in stated] or results[:1]
         elif used_web_search and self.web_discoverer.keeps_order(query, role):
             shown = {normalize_url(r["url"]) for r in results}
             for u in seeds:
