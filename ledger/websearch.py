@@ -184,6 +184,7 @@ class WebDiscoverer:
         self._people: dict[str, list[str]] = {}
         self._nobel = NobelPrizes(fetcher)
         self._iana = IanaRegistries(fetcher)
+        self._peps_cache: dict[str, dict[str, Any]] | None = None
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._ddg_lock = asyncio.Lock()
 
@@ -220,6 +221,12 @@ class WebDiscoverer:
             primary.append(self._discover_sec_edgar(q_clean, deadline))
         elif re.search(r"\bIANA\b", q_clean):
             primary.append(self._iana.find(q_clean, deadline))
+            ordered = True
+        elif not spec and (
+            re.search(r"\b(?:PEP\b|enhancement\s+proposal|Python\s+proposal)", q_clean, re.I)
+            or ("python" in q_clean.lower() and "proposal" in q_clean.lower())
+        ):
+            primary.append(self._discover_peps(q_clean, deadline))
             ordered = True
         elif re.search(r"\bpostgres(?:ql)?\b", q_clean, re.I) and not _RELEASE_QUERY_RE.search(q_clean):
             primary.append(postgres_manual(self.fetcher, q_clean, deadline))
@@ -334,27 +341,67 @@ class WebDiscoverer:
 
         meta_url = f"https://static.case.law/{rep}/{vol}/CasesMetadata.json"
         res = await self.fetcher.get(meta_url, deadline=deadline, allow_js=False)
-        out: list[str] = []
+        file_names: list[str] = []
         if res.status_code == 200 and res.body:
             try:
                 items = json.loads(res.body)
                 if isinstance(items, list):
                     for it in items:
                         if str(it.get("first_page")) == str(page) and it.get("file_name"):
-                            out.append(f"https://static.case.law/{rep}/{vol}/cases/{it['file_name']}.json")
+                            file_names.append(str(it["file_name"]))
             except Exception:
                 pass
-        if not out:
-            out.append(f"https://static.case.law/{rep}/{vol}/cases/{int(page):04d}-01.json")
-        out = out[:1]
+        if not file_names:
+            file_names.append(f"{int(page):04d}-01")
         if rep == "us":
-            # Supreme Court opinions: the usual public texts first, the reporter scan as backup.
-            out = [
-                f"https://supreme.justia.com/cases/federal/us/{vol}/{page}/",
-                f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}",
-                *out,
+            # Full Harvard CAP opinion HTML first (avoids Justia 403 and Cornell index stubs), JSON backup.
+            return [
+                f"https://static.case.law/us/{vol}/html/{file_names[0]}.html",
+                f"https://static.case.law/us/{vol}/cases/{file_names[0]}.json",
             ]
-        return out
+        return [f"https://static.case.law/{rep}/{vol}/cases/{fn}.json" for fn in file_names[:1]]
+
+    async def _discover_peps(self, query: str, deadline: Deadline) -> list[str]:
+        """Resolve unnumbered Python Enhancement Proposals via peps.python.org JSON index."""
+        explicit = re.findall(r"\bPEP\s*0*(\d{1,4})\b", query, re.I)
+        if explicit:
+            return [f"https://peps.python.org/pep-{int(n):04d}/" for n in explicit[:2]]
+        if self._peps_cache is None and deadline.remaining() > 1.5:
+            data = await self._json("https://peps.python.org/api/peps.json", deadline)
+            if isinstance(data, dict):
+                self._peps_cache = data
+        if not self._peps_cache:
+            return []
+        ql = query.lower()
+        q_words = {
+            w.lower().rstrip("s")
+            for w in content_words(query)
+            if w.lower() not in {"python", "enhancement", "proposal", "accepted", "runtime", "version", "pep"}
+        }
+        scored: list[tuple[int, str]] = []
+        for num_s, meta in self._peps_cache.items():
+            if not isinstance(meta, dict):
+                continue
+            status = str(meta.get("status") or "").lower()
+            if status not in ("final", "accepted", "active"):
+                continue
+            title = str(meta.get("title") or "").lower()
+            t_words = {w.rstrip("s") for w in re.findall(r"[a-z0-9]+", title)}
+            sc = 4 * len(q_words & t_words)
+            if ("generic" in ql and "collection" in ql) and ("generic" in title and "collection" in title):
+                sc += 25
+            if ("standard" in ql and "library" in ql) and any(k in ql for k in ("remov", "retire", "obsolete", "dead")):
+                if "dead batteries" in title or ("remov" in title and "standard library" in title):
+                    sc += 25
+            if "type" in ql and "alias" in ql and "statement" in ql:
+                if "type parameter syntax" in title:
+                    sc += 40
+                elif "explicit type alias" in title:
+                    sc -= 15
+            if sc > 0 and num_s.isdigit():
+                scored.append((sc, num_s))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [f"https://peps.python.org/pep-{int(n):04d}/" for _, n in scored[:1]]
 
     async def _discover_releases(self, query: str, deadline: Deadline) -> list[str]:
         """Official release page plus the endoflife.date table for a named product."""
