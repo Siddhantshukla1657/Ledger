@@ -22,8 +22,12 @@ from .guard import Deadline
 from .rank import stem, tokenize
 
 BIO_RE = re.compile(r"\b(?:birth|born|biograph\w*|birthday|birthplace)\b", re.I)
+# "namesake", "named after", "the explorer who gave his name to ..."
+NAMESAKE_RE = re.compile(
+    r"\bnamesakes?\b|\bnamed\b|\beponym|\b(?:gave|gives?|lent)\s+(?:his|her|its|their)\s+names?\s+to\b|\b(?:after|for)\s+whom\b|\bbears?\s+(?:his|her|the)\s+name\b|\borigin\s+of\s+(?:the\s+|its\s+)?name\b", re.I
+)
 RELATION_RE = re.compile(
-    r"\b(?:architects?|design(?:ed|er|ers)?|engineers?|namesakes?|named|eponym\w*|founders?|founded\s+by|discover(?:ed|er)|invent(?:ed|or)|creator|author|sculptor)\b", re.I
+    r"\b(?:architects?|design(?:ed|er|ers)?|engineers?|(?:gave|gives?|lent)\s+(?:his|her|its|their)\s+names?\s+to|(?:after|for)\s+whom|bears?\s+(?:his|her|the)\s+name|namesakes?|named|eponym\w*|founders?|founded\s+by|discover(?:ed|er)|invent(?:ed|or)|creator|author|sculptor)\b", re.I
 )
 
 
@@ -175,7 +179,7 @@ def pick_laureates(items: list[dict[str, Any]], query: str, cats: list[str]) -> 
 # ---------------------------------------------------------------- Wikidata relations
 
 _RELATIONS = [
-    (re.compile(r"\bnamesakes?\b|\bnamed\b|\beponym", re.I), ("P138",)),
+    (NAMESAKE_RE, ("P138",)),
     (re.compile(r"\barchitects?\b|\bdesign", re.I), ("P84", "P287", "P170")),
     (re.compile(r"\bengineers?\b", re.I), ("P631", "P84", "P287")),
     (re.compile(r"\bsculptor|\bcreator|\bartist", re.I), ("P170",)),
@@ -259,6 +263,67 @@ def best_slug(slugs: list[str], q: list[str]) -> str:
         if key > best_key:
             best, best_key = s, key
     return best if best_key[0] >= 2 else ""
+
+
+# ---------------------------------------------------------------- Python enhancement proposals
+
+PEP_QUERY_RE = re.compile(r"\bPEPs?\b|\benhancement\s+proposals?\b|\bPython\b.*\bproposals?\b|\b(?:accepted|rejected|final)\s+Python\b", re.I)
+
+
+class PepIndex:
+    """The published list of proposals; a question that describes one is matched to its title."""
+
+    def __init__(self, fetcher: Fetcher) -> None:
+        self.fetcher = fetcher
+        self._items: list[dict[str, Any]] = []
+
+    async def find(self, query: str, deadline: Deadline) -> list[str]:
+        if not PEP_QUERY_RE.search(query) or not re.search(r"\bPython\b|\bPEPs?\b", query):
+            return []
+        if not self._items:
+            data = await _json(self.fetcher, "https://peps.python.org/api/peps.json", deadline)
+            self._items = [v for v in (data or {}).values() if isinstance(v, dict) and v.get("title")] if isinstance(data, dict) else []
+        n = best_pep(self._items, query)
+        return [f"https://peps.python.org/pep-{n:04d}/"] if n else []
+
+
+_PEP_NOISE = {stem(w) for w in "python pep proposal enhancement accepted final rejected standard version runtime change make first earlier future table module use using support list".split()}
+
+
+def best_pep(items: list[dict[str, Any]], query: str) -> int:
+    def words(text: str) -> set[str]:
+        out: set[str] = set()
+        for t in tokenize(text.replace("-", " ")):
+            w = stem(t)
+            out.add("generic" if w.startswith("generic") else "remov" if w.startswith("remov") else w)
+        return out
+
+    q = words(query)
+    rows = [(i, words(str(i.get("title") or ""))) for i in items]
+    df = Counter(w for _, ws in rows for w in ws)
+    n = max(1, len(rows))
+    best, best_s, second = 0, 0.0, 0.0
+    for i, ws in rows:
+        hit = ws & q
+        joined = re.sub(r"[^a-z]", "", str(i.get("title") or "").lower())
+        if len(joined) >= 8 and joined in query.lower():
+            hit = set(ws)  # "dataclasses" for "Data Classes"
+        strong = hit - _PEP_NOISE
+        if not strong:
+            continue
+        s = sum((math.log(1 + n / df[w])) * (0.35 if w in _PEP_NOISE else 1.0) for w in hit)
+        s *= (len(hit) / len(ws)) ** 0.5
+        status = str(i.get("status") or "").lower()
+        if status in ("rejected", "withdrawn", "deferred", "superseded") and "reject" not in query.lower():
+            s *= 0.5
+        elif status == "draft" and re.search(r"\baccepted|\bfinal", query, re.I):
+            s *= 0.5
+        if s > best_s:
+            best, best_s, second = int(i.get("number") or 0), s, best_s
+        elif s > second:
+            second = s
+    # A title that merely shares one word with the question is no match.
+    return best if best_s >= 0.6 * math.log(1 + n) and best_s >= 1.05 * second else 0
 
 
 # ---------------------------------------------------------------- PostgreSQL manual

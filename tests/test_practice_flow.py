@@ -235,7 +235,7 @@ def test_real_boeing_statement_layout():
          "as of December 31, 2018? Answer in millions of dollars.")
     out = build_outline(page, q, lambda p, b: b.text)
     text = open_evidence(page, out[0]["slice_id"], q)[1]
-    assert text.splitlines()[1:] == ["Property, plant and equipment, net — 12,645 (Dec. 31, 2018)"]
+    assert text.splitlines()[1:] == ["Property, plant and equipment, net — 2018: 12,645"]
     assert "Definition" not in text
 
 

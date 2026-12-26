@@ -253,9 +253,11 @@ def _is_hidden_style(style: str) -> bool:
 def _collect_controlled_ids(tree: lxml_html.HtmlElement) -> set[str]:
     """Find element IDs controlled by a visible tab/accordion trigger."""
     controlled: set[str] = set()
+    tabs = 0
     for el in tree.iter():
         if not isinstance(el.tag, str):
             continue
+        tabs += (el.get("role") or "").lower() == "tab"
         target = el.get("aria-controls")
         if target:
             for tid in target.split():
@@ -267,7 +269,12 @@ def _collect_controlled_ids(tree: lxml_html.HtmlElement) -> set[str]:
             parent = el.getparent()
             if parent is not None and parent.get("id"):
                 controlled.add(parent.get("id"))
+    if tabs >= 2:
+        controlled.add(_TABS_SHOWN)
     return controlled
+
+
+_TABS_SHOWN = "\0tabs"  # the page shows a row of tabs, so a panel marked as such can be opened
 
 
 def _is_interactive_disclosure_panel(el: lxml_html.HtmlElement, controlled_ids: set[str]) -> bool:
@@ -278,7 +285,7 @@ def _is_interactive_disclosure_panel(el: lxml_html.HtmlElement, controlled_ids: 
     el_id = el.get("id") or ""
     if el_id and el_id in controlled_ids:
         return True
-    if role == "tabpanel" and el_id in controlled_ids:
+    if role == "tabpanel" and (el_id in controlled_ids or _TABS_SHOWN in controlled_ids):
         return True
     if el.get("data-accordion-panel") is not None and el_id in controlled_ids:
         return True

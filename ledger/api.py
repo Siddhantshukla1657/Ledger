@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
 from .evidence import build_outline, is_person, open_evidence, title_date
-from .exact import ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
+from .exact import cited_topic, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
 from .fresh import analyze_freshness, extract_date
@@ -64,7 +64,7 @@ def _console_trace(endpoint: str, req: Any, resp: dict[str, Any]) -> None:
             for w in resp.get("warnings", [])[:2]:
                 print(f"   ! {one_line(w.get('detail'), 110)}", file=sys.stderr)
         elif endpoint == "/open":
-            width = 900 if ".sites." in (req.get("url") or "") else 260
+            width = 900 if re.search(r"\.sites\.|amazon\.com|wikipedia\.org|case\.law", req.get("url") or "") else 420
             print(f"[open] {short(req.get('url', ''))} {one_line(req.get('slice_id'), 24)} | {one_line(resp.get('content'), width)}", file=sys.stderr)
         elif endpoint == "/inspect" and not resp.get("outline"):
             print(f"[inspect] {short(req.get('url', ''))} | EMPTY {one_line(resp.get('warnings'), 120)}", file=sys.stderr)
@@ -226,7 +226,7 @@ def _effective_role(role: str | None, account: dict[str, Any] | str | None) -> s
     return "anonymous"
 
 
-_NAMESAKE_Q_RE = re.compile(r"\b(?:namesakes?|named\s+(?:after|for|in\s+hono)|eponym)", re.I)
+_NAMESAKE_Q_RE = re.compile(r"\b(?:namesakes?|named\s+(?:after|for|in\s+hono)|eponym|(?:gave|gives?|lent)\s+(?:his|her|its|their)\s+names?\s+to|(?:after|for)\s+whom|bears?\s+(?:his|her|the)\s+name)", re.I)
 _NAMED_AFTER_RE = re.compile(r"\bnam(?:ed|esake)\b.{0,60}?\b(?:after|for|hono)|\bnamesake\b|\beponym", re.I)
 
 
@@ -305,7 +305,7 @@ def _title_named(page: PageRecord, query: str) -> bool:
 
 
 def _people_first(
-    ranked: list[tuple[Block, PageRecord, float]], pages: list[PageRecord], people: list[str], query: str
+    ranked: list[tuple[Block, PageRecord, float]], pages: list[PageRecord], people: list[str], query: str, subject: str = ""
 ) -> list[tuple[Block, PageRecord, float]]:
     """Put the person the question describes where a reader will open them.
 
@@ -314,15 +314,17 @@ def _people_first(
     """
     wanted = {same_page_key(u): i for i, u in enumerate(people)}
     by_key = {same_page_key(p.url): p for p in pages}
+    main = same_page_key(subject) if subject else ""
     shown = {same_page_key(it[1].url) for it in ranked}
     top = ranked[0][2] if ranked else 1.0
-    for key, i in wanted.items():
+    for key in [*wanted, *([main] if main and main not in wanted else [])]:
         page = by_key.get(key)
         if page is not None and key not in shown and page.blocks:
             first = next((b for b in page.blocks if b.block_type != "heading" and len(b.text) > 40), page.blocks[0])
             ranked.append((first, page, top * 0.5))
     hits = sorted((it for it in ranked if same_page_key(it[1].url) in wanted), key=lambda it: wanted[same_page_key(it[1].url)])
     rest = [it for it in ranked if same_page_key(it[1].url) not in wanted]
+    rest.sort(key=lambda it: same_page_key(it[1].url) != main)  # "the longest river in X" is this page
     if BIO_RE.search(query) or re.search(r"\b(?:nobel|laureates?)\b", query, re.I):
         # Without a known person, any biography beats a page that merely mentions one.
         if BIO_RE.search(query):
@@ -677,6 +679,11 @@ class LedgerEngine:
         non_serp_pages = [p for p in pages if not _is_serp_page(p.url, p.title)]
         if non_serp_pages:
             pages = non_serp_pages
+        if used_web_search and _CITE_RE.search(query):
+            # Cornell answers some citations with a bare list of the cases reported there: not the opinion.
+            opinions = [p for p in pages if not re.match(r"Cases\s+for\s+\d+\s+U\.?\s?S", p.title or "")]
+            failed_urls |= {normalize_url(p.url) for p in pages if p not in opinions}
+            pages = opinions or pages
 
         if role != "anonymous" and not used_web_search:
             pages = on_topic_pages(query, pages)
@@ -740,8 +747,9 @@ class LedgerEngine:
                 top_score = ranked[0][2] if ranked else 0.0
                 ranked = [it for i, it in enumerate(ranked) if i < 5 and it[2] >= 0.08 * top_score]
                 people = self.web_discoverer.people(query)
-                if people or BIO_RE.search(query):
-                    ranked = _people_first(ranked, pages, people, query)[:4]
+                subject = self.web_discoverer.subject(query)
+                if people or subject or BIO_RE.search(query):
+                    ranked = _people_first(ranked, pages, people, query, subject)[:4]
         if role != "anonymous" and ranked:
             self._role_hint[normalize_url(ranked[0][1].url)] = role
         # When a question names a table row, keep only sources that show that row,
@@ -775,8 +783,10 @@ class LedgerEngine:
                                 at = [i for i, c in enumerate(h.blocks[0].cells) if wanted & set(re.findall(r"\d[\d,.]*", c))]
                                 h = replace(h, cols=at[:1] or h.cols)
                             exact[u] = h
-                            keep = [u, keep[0]]
+                            keep = [u]
                             break
+            # A view EDGAR generates from the same filing adds nothing to the filing itself.
+            keep = keep[:1] + [u for u in keep[1:] if not (re.search(r"/R\d+\.htm$", u) and u.rsplit("/", 1)[0] == keep[0].rsplit("/", 1)[0])]
             ranked = [(exact[u].blocks[0], by_url[u], float(len(keep) - i)) for i, u in enumerate(keep)]
         max_age_days = _extract_max_age_days(req.freshness)
         cutoff: date | None = None
@@ -821,7 +831,7 @@ class LedgerEngine:
             if page.url in exact:
                 hit = exact[page.url]
                 slim["why"] = _trim_why(render_rows(page, hit.blocks, hit.cols).split("\n", 1)[1], 300)
-            elif plan_query(query).is_claim:
+            elif plan_query(query).is_claim or (cited_topic(query) and is_opinion(page)):
                 picks = deciding_sentences(page, query, 1)
                 if picks:
                     slim["why"] = _trim_why(render_sentences(page, picks).split("\n", 1)[1], 300)

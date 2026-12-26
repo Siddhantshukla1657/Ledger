@@ -18,6 +18,8 @@ from .providers import (
     RELATION_RE,
     IanaRegistries,
     NobelPrizes,
+    PEP_QUERY_RE,
+    PepIndex,
     postgres_manual,
     product_docs,
     related_people,
@@ -182,8 +184,10 @@ class WebDiscoverer:
         self._release_urls: set[str] = set()
         self._anchors: dict[str, list[str]] = {}
         self._people: dict[str, list[str]] = {}
+        self._subjects: dict[str, str] = {}
         self._nobel = NobelPrizes(fetcher)
         self._iana = IanaRegistries(fetcher)
+        self._peps = PepIndex(fetcher)
         self._eol_products: list[tuple[str, set[str]]] | None = None
         self._ddg_lock = asyncio.Lock()
 
@@ -202,6 +206,9 @@ class WebDiscoverer:
             docs = [f"https://www.rfc-editor.org/rfc/rfc{n}.html"] if spec.group(1) == "RFC" else [f"https://peps.python.org/pep-{n:04d}/"]
             if not await self._existing(docs, deadline):
                 docs = []
+        about_pep = bool(PEP_QUERY_RE.search(q_clean)) and not docs
+        if about_pep:
+            docs = await self._peps.find(q_clean, deadline)
         if docs:
             self._keep_order.add(cache_key)
             self._query_cache[cache_key] = list(docs)
@@ -224,7 +231,7 @@ class WebDiscoverer:
         elif re.search(r"\bpostgres(?:ql)?\b", q_clean, re.I) and not _RELEASE_QUERY_RE.search(q_clean):
             primary.append(postgres_manual(self.fetcher, q_clean, deadline))
             ordered = True
-        elif _RELEASE_QUERY_RE.search(q_clean):
+        elif _RELEASE_QUERY_RE.search(q_clean) and not about_pep:
             primary.append(self._discover_releases(q_clean, deadline))
             ordered = True
         budget = min(9.0, deadline.remaining() * 0.55)
@@ -241,6 +248,8 @@ class WebDiscoverer:
         merged = interleave(await self._gather(self._general(q_clean, deadline, role), budget))
         named = list(dict.fromkeys(self.people(q_clean) + self.anchors(q_clean)))
         urls = named + [u for u in merged if u not in named]
+        # Mirrors and drafts of a proposal: cite the published one.
+        urls = list(dict.fromkeys(f"https://peps.python.org/{m.group(1)}/" if (m := re.search(r"/(pep-\d{4})(?:/|\.html|\.rst|$)", u)) else u for u in urls))
         if urls:
             self._query_cache[cache_key] = list(urls)
         return urls
@@ -285,6 +294,10 @@ class WebDiscoverer:
     def people(self, query: str) -> list[str]:
         """Pages of the person or body the question describes without naming."""
         return self._people.get(self._key(query), [])
+
+    def subject(self, query: str) -> str:
+        """The page of "the longest river within X", when an article says those very words of itself."""
+        return self._subjects.get(self._key(query), "")
 
     async def people_of(self, query: str, titles: list[str], deadline: Deadline) -> list[str]:
         """Who the articles just read are named for, or designed by."""
@@ -348,7 +361,8 @@ class WebDiscoverer:
             out.append(f"https://static.case.law/{rep}/{vol}/cases/{int(page):04d}-01.json")
         out = out[:1]
         if rep == "us":
-            # Supreme Court opinions: the usual public texts first, the reporter scan as backup.
+            # Supreme Court opinions: the usual public texts first, the reporter's own text as backup.
+            # (Cornell prints a bare list of cases at some of these addresses; find() drops it.)
             out = [
                 f"https://supreme.justia.com/cases/federal/us/{vol}/{page}/",
                 f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}",
@@ -520,9 +534,11 @@ class WebDiscoverer:
         )
         q_words = {w.lower().rstrip("s") for w in content_words(query)}
         pages: list[tuple[int, str]] = []
+        filed: list[str] = []
         if summary.status_code == 200 and summary.body:
             try:
                 root = etree.fromstring(summary.body.encode("utf-8"), etree.XMLParser(recover=True, resolve_entities=False))
+                filed = [str(f.get("original") or f.text or "").strip() for f in root.iter("File")]
                 for rep in root.iter("Report"):
                     name = (rep.findtext("ShortName") or "").strip()
                     html_name = (rep.findtext("HtmlFileName") or "").strip()
@@ -545,13 +561,14 @@ class WebDiscoverer:
         out = [f"{base}/{name}" for _, name in pages[: 1 if plan_query(query).statement and pages and pages[0][0] >= 12 else 3]]
         if doc:
             out.insert(1 if out else 0, f"{base}/{doc}")
-        if isinstance(index, dict):
-            # Some filers (IBM, for one) keep the statements in Exhibit 13.
-            for item in (index.get("directory") or {}).get("item") or []:
-                name = str(item.get("name") or "")
-                if re.search(r"(?:ex[-_]?13|exhibit13|_d2)[^/]*\.html?$", name, re.I) and name != doc:
-                    out.append(f"{base}/{name}")
-                    break
+        # Some filers (IBM, for one) keep the statements in Exhibit 13.
+        names = [str(i.get("name") or "") for i in ((index or {}).get("directory") or {}).get("item") or []] if isinstance(index, dict) else []
+        names += filed
+        exhibit = next((n for n in names if re.search(r"(?:ex[-_]?13|exhibit13|_d2)[^/]*\.html?$", n, re.I) and n != doc), "")
+        if not names and (m := re.fullmatch(r"([a-z]+-\d{8})\.htm", doc or "")):
+            exhibit = f"{m.group(1)}_d2.htm"  # neither listing loaded: inline filings number their documents
+        if exhibit:
+            out.append(f"{base}/{exhibit}")
         return out
 
     async def _discover_sec_edgar(self, query: str, deadline: Deadline) -> list[str]:
@@ -707,6 +724,8 @@ class WebDiscoverer:
         )
         named = named if isinstance(named, list) else []
         named = exact_named + [u for u in named if u not in exact_named]
+        if exact_named:
+            self._subjects[self._key(query)] = exact_named[0]
         self._anchors[" ".join(query.split()).lower()] = named
         if named and RELATION_RE.search(query):
             await self.people_of(query, [unquote(u.rsplit("/wiki/", 1)[-1]).replace("_", " ") for u in named], deadline)

@@ -75,6 +75,12 @@ def _window(label: list[str], q: list[str]) -> tuple[int, int] | None:
     return None
 
 
+def _named_years(text: str) -> set[str]:
+    """Years asked about, leaving out the one that only names the report ("FY2019 Form 10-K")."""
+    rest = re.sub(r"\b(?:FY|fiscal(?:\s+year)?)\s*\d{4}\b|\b\d{4}\s+(?:annual\s+report|form\b|10-?K)", " ", text, flags=re.I)
+    return set(_YEAR_RE.findall(rest))
+
+
 def _pick_columns(block: Block, label_col: int, plan: QueryPlan, q_set: set[str]) -> list[int]:
     heads = block.col_headers
     if not heads:
@@ -87,7 +93,9 @@ def _pick_columns(block: Block, label_col: int, plan: QueryPlan, q_set: set[str]
             years = {d[:4] for d in dates}
             hit = [i for i in filled if set(_YEAR_RE.findall(heads[i])) & years]
         if hit:
-            return hit
+            # "December 31, 2023 and 2022": the second year is asked for as well.
+            more = _named_years(plan.raw) - {d[:4] for d in dates}
+            return [i for i in filled if i in hit or set(_YEAR_RE.findall(heads[i])) & more]
     if plan.statement:
         return []
     if _CHANGE_RE.search(plan.core):
@@ -118,9 +126,34 @@ def _group_total(page: PageRecord, b: Block) -> Block | None:
     return None
 
 
+_SPEC_RE = re.compile(r"\bPEP\s*\d+", re.I)
+
+
+def identifier_rows(page: PageRecord, query: str) -> ExactRows | None:
+    """Rows of a specification's table that start with a name the question lists ("asynchat", "audioop")."""
+    asked = {t.lower() for t in re.findall(r"[A-Za-z_][\w.-]{2,}", query)} - {"module", "modules", "name", "version", "library", "standard", "type", "table"}
+    tables: dict[int, list[Block]] = {}
+    for b in page.blocks:
+        name = next((c for c in b.cells if c), "") if b.table_id >= 0 and not b.unverified_notice else ""
+        if name and " " not in name.strip() and name.strip().lower() in asked and len([c for c in b.cells if c]) >= 3:
+            tables.setdefault(b.table_id, []).append(b)
+    if not tables:
+        return None
+    best = max(tables.values(), key=lambda rows: (len(rows), len(rows[0].cells)))
+    if len(best) == 1:
+        # One name of a short table: its neighbours are what it is compared with.
+        whole = [b for b in page.blocks if b.table_id == best[0].table_id and not b.unverified_notice]
+        if sum(len(b.text) for b in whole) <= 3500:
+            best = best + [b for b in whole if b is not best[0]]
+            return ExactRows(best, [], 1.0, 1)
+    return ExactRows(best[:8], [], float(len(best)), len(best))
+
+
 def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
     """Rows whose label is named in the question, from the best-fitting table."""
     plan = plan_query(query)
+    if _SPEC_RE.match(page.title or ""):
+        return identifier_rows(page, query) if re.search(r"\btables?\b", plan.raw, re.I) else None
     if not plan.wants_table:
         return None
     q = _stems(plan.core)
@@ -186,6 +219,10 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
         cols = _pick_columns(first, kept[0][3], plan, q_set)
         if len(kept) > 1 and not plan.statement and len([h for h in first.col_headers if h]) <= 4:
             cols = []  # several rows of a small table: the other column may be the code asked for
+        if len(kept) > 1 and plan.statement and len(cols) == 1:
+            # Several lines of a statement are read side by side with the comparison year printed next to them.
+            years = [i for i, h in enumerate(first.col_headers) if _YEAR_RE.search(h) and i < len(first.cells) and _NUM_RE.search(first.cells[i])]
+            cols = years if cols[0] in years and len(years) == 2 else cols
         score += 2.5 if cols else 0.0
         if not plan.statement:
             # A group table repeats a team with its group-stage figures only.
@@ -193,6 +230,11 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
                 score -= 2.5
             if re.search(r"\b(?:overall|final|ranking|standings)\b", name, re.I) and re.search(r"\b(?:overall|final|standings|rankings?|full|tournament|all)\b", plan.raw, re.I):
                 score += 1.0
+            if "group" not in q_set and re.search(r"\b(?:standings|tournament|goals|GF|GA)\b", plan.raw):
+                # The same team stands in a group table (3 played) and in the full one (7 played).
+                at = next((i for i, h in enumerate(first.col_headers) if re.fullmatch(r"\W*(?:Pld|MP|GP|P|Played|Matches(?:\s+played)?|Games(?:\s+played)?)\W*", h, re.I)), -1)
+                if 0 <= at < len(first.cells) and (m := re.match(r"\d{1,2}\b", first.cells[at])):
+                    score += 0.8 * min(10, int(m.group(0)))
         if plan.statement and not cols and len(asked := _dates(plan.core)) == 1:
             # No year above the columns: statements print the reporting year first.
             year = next(iter(asked))[:4]
@@ -205,6 +247,7 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
 
 
 def _plain_cell(c: str) -> str:
+    c = re.sub(r"^\$\s+(?=[\d(])", "$", c)
     return re.sub(r"\s*(?:\[[A-Za-z0-9]{1,3}\]|[*†‡§])+\s*$", "", c).strip()
 
 
@@ -221,7 +264,7 @@ def table_lines(blocks: list[Block], cols: list[int] | None = None, names: dict[
         shown = [i for i in shown if i in cols or i == label_i]
     heads = [re.sub(r",(?=\d{4}\b)", ", ", first.col_headers[i]).strip() if i < len(first.col_headers) else "" for i in shown]
     titled = any(heads)
-    if titled and not heads[0]:
+    if titled and (not heads[0] or len(heads[0]) > 40):
         heads[0] = "Item"  # an unnamed first column still needs its place, or every heading shifts
     lines = [" | ".join(h or "-" for h in heads)] if titled else []
     for b in blocks:
@@ -234,6 +277,26 @@ def table_lines(blocks: list[Block], cols: list[int] | None = None, names: dict[
     return [ln for ln in lines if ln.strip(" |-")]
 
 
+def _short_head(b: Block, i: int, only: bool) -> str:
+    """Column heading; for one figure "September 30, 2023" becomes "2023", unless two columns share that year.
+
+    A day number beside the figure ("43,715 (September 30, 2023)") can be taken for the answer.
+    """
+    h = re.sub(r",(?=\d{4}\b)", ", ", b.col_headers[i]) if i < len(b.col_headers) else ""
+    years = _YEAR_RE.findall(h)
+    if only and _DAY_RE.search(h) and len(set(years)) == 1 and len(_dates(h)) == 1:
+        same = [j for j, x in enumerate(b.col_headers) if years[0] in x and j < len(b.cells) and _NUM_RE.search(b.cells[j])]
+        if len(same) == 1:
+            return years[0]
+    return h
+
+
+def _short_unit(unit: str) -> str:
+    """"(In millions, except number of shares, which are reflected in thousands...)" -> "In millions"."""
+    m = re.search(r"((?:(?:US\s+)?dollars|amounts|USD|\$)?\s*\bin\s+(?:millions|thousands|billions)(?:\s+of\s+(?:US\s+)?dollars)?)", unit, re.I)
+    return m.group(1).strip() if m and re.search(r"except", unit, re.I) else unit
+
+
 def _row_text(b: Block, cols: list[int]) -> str:
     label = next((c for c in b.cells if c and re.search(r"[A-Za-z]{2}", c)), "")
     label_i = b.cells.index(label) if label else -1
@@ -241,7 +304,7 @@ def _row_text(b: Block, cols: list[int]) -> str:
     for i, c in enumerate(b.cells):
         if not c or i == label_i or (cols and i not in cols):
             continue
-        h = re.sub(r",(?=\d{4}\b)", ", ", b.col_headers[i]) if i < len(b.col_headers) else ""
+        h = _short_head(b, i, len(cols) == 1)
         # The figure follows the row name directly. A date in between ("Goodwill - June 30, 2023: 67,886")
         # puts another number first, and a reader looking for the figure can take the 30.
         parts.append(f"{c} ({h})" if h and _DAY_RE.search(h) else f"{h}: {c}" if h else c)
@@ -250,10 +313,11 @@ def _row_text(b: Block, cols: list[int]) -> str:
 
 def render_rows(page: PageRecord, blocks: list[Block], cols: list[int]) -> str:
     first = blocks[0]
-    where = [page.title] if page.title else []
+    # "aapl-20230930" is a file name, not a title.
+    where = [page.title] if page.title and not re.fullmatch(r"[a-z]+-\d{8}\w*", page.title) else []
     for x in (first.heading_path[-1] if first.heading_path else "", first.caption):
-        if x and x not in where:
-            where.append(x)
+        if x and x not in where and x != page.title:
+            where.append(x if len(x) < 40 else _short_unit(x))
     rows = []
     names: dict[int, str] = {}
     for b in blocks:
@@ -266,8 +330,12 @@ def render_rows(page: PageRecord, blocks: list[Block], cols: list[int]) -> str:
                 text = f"{names[b.position]} — {text}"
         rows.append(text)
     unit = next((h for h in first.col_headers if re.search(r"million|thousand|billion", h, re.I)), "") or first.unit_note
-    if unit and unit not in " ".join(where):
+    if not unit and (m := re.search(r"\| (\(?[^|]{0,60}\bin (?:millions|thousands|billions)\b[^|]*)$", first.text, re.I)):
+        unit = m.group(1)  # a unit line inside the table is kept at the end of each row's text
+    unit = _short_unit(unit)
+    if unit and unit.lower() not in " ".join(where).lower():
         where.append(unit)
+    where = where or [page.title or page.url]
     lines = rows
     if len(blocks) > 1 or len(cols) != 1:
         same = len({b.table_id for b in blocks}) == 1
@@ -307,9 +375,27 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+CITE_RE = re.compile(r"\b\d{1,4}\s+(?:F\.?\s*(?:4th|3d|2d)|F\.|U\.\s?S\.|S\.?\s*Ct\.)\s+\d{1,4}\b(?:\s*\([^)]*\d{4}\))?", re.I)
+_COURT_WORDS_RE = re.compile(r"\b(?:majority|court|supreme|opinion|holding|held|exact|sentence|quote|case|about|decision|dissent)\b", re.I)
+
+
+def cited_topic(query: str) -> str:
+    """What a search for a cited case is about: its words without the case name and citation."""
+    m = CITE_RE.search(query or "")
+    if not m or plan_query(query).is_claim:
+        return ""
+    after = _COURT_WORDS_RE.sub(" ", query[m.end():])
+    return " ".join(after.split()) if len(_stems(after)) >= 2 else ""
+
+
+def is_opinion(page: PageRecord) -> bool:
+    return bool(re.search(r"\bv\.?\s", page.title or "") or re.search(r"static\.case\.law|/supremecourt/text/|supreme\.justia\.com/cases", page.url))
+
+
 def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tuple[Block, int]]:
     """Sentences of the court's opinion closest to the claim, conclusions first."""
-    want = set(_stems(plan_query(query).core))
+    topic = cited_topic(query)
+    want = set(_stems(topic or plan_query(query).core))
     pool: list[tuple[Block, int, str, set[str]]] = []
     for b in page.blocks:
         part = (b.heading_path[0] if b.heading_path else "").lower()

@@ -7,9 +7,9 @@ import re
 from collections import Counter
 from typing import Any
 
-from .exact import deciding_sentences, exact_rows, open_rows, open_sentences, render_rows, render_sentences, sentences_id, table_lines
+from .exact import cited_topic, deciding_sentences, exact_rows, is_opinion, open_rows, open_sentences, render_rows, render_sentences, sentences_id, table_lines
 from .models import Block, PageRecord, _trim_why, block_kind, estimate_tokens
-from .providers import BIO_RE, role_class
+from .providers import BIO_RE, NAMESAKE_RE, role_class
 from .query import plan_query
 from .rank import _FACTUAL_RE, _is_link_only_block, _role_terms, score_blocks, stem, tokenize
 
@@ -42,6 +42,8 @@ def focus_sentences(text: str, query: str, max_len: int = 700) -> str:
     sents = sentences(text)
     want = {stem(t) for t in tokenize(query)}
     scores = [len(want & {stem(t) for t in tokenize(s)}) / (1 + len(s) / 900) for s in sents]
+    if NAMESAKE_RE.search(query):
+        scores = [x + (4.0 if _NAMING_RE.search(s) else 0.0) for x, s in zip(scores, sents)]
     best = max(range(len(sents)), key=lambda i: scores[i])
     lo = hi = best
     size = len(sents[best])
@@ -70,10 +72,52 @@ _FACT_FAMILIES = [
     (re.compile(r"\bdedicat|\bunveil", re.I), re.compile(r"^(?:dedicated|dedication|unveiled|opened)\b", re.I)),
     (re.compile(r"\blaunch", re.I), re.compile(r"^launch", re.I)),
     (re.compile(r"\barchitect|\bdesign|\bengineer|\bcreator", re.I), re.compile(r"^(?:architects?|designers?|designed\s+by|engineers?|structural\s+engineer|main\s+contractor|sculptor|artist)", re.I)),
-    (re.compile(r"\bnamesake|\bnamed|\bname\b|\beponym", re.I), re.compile(r"^(?:named\s+(?:after|for)|namesake|etymology|names?)\b", re.I)),
+    (re.compile(NAMESAKE_RE.pattern + r"|\bname\b", re.I), re.compile(r"^(?:named\s+(?:after|for)|namesake|etymology|names?)\b", re.I)),
     (re.compile(r"\bnobel|\bprize|\baward|\blaureate", re.I), re.compile(r"^(?:awards?|first\s+award)\b", re.I)),
     (re.compile(r"\bcomplet|\bbuilt|\bconstruct", re.I), re.compile(r"^(?:completed|built|construction)", re.I)),
 ]
+
+
+# "is named after the engineer Gustave Eiffel", "renamed ... in honor of", "in honour of ..."
+_NAMING_RE = re.compile(r"\b(?:re)?nam(?:ed|ing)\b.{0,90}?\b(?:after|for|hono(?:u)?r(?:s|ed|ing)?)\b|\bnamesake\b|\beponym", re.I | re.S)
+_HATNOTE_RE = re.compile(r"^\W*(?:this\s+(?:article|page|section|list)\s+(?:is|describes|needs|may|has)\b|for\s+(?:other\s+uses|the\b.{0,80}\bsee)\b|not\s+to\s+be\s+confused|.{0,120}\bredirects?\s+here\b|see\s+also\b|main\s+article|coordinates\b)", re.I)
+
+
+def _article_name(page: PageRecord) -> str:
+    return re.sub(r"\s+[-–]\s+Wikipedia.*$|\s*\([^)]*\)", "", page.title or "").strip()
+
+
+def opening_paragraph(page: PageRecord) -> Block | None:
+    """The article's first real paragraph: not a hatnote above it, nor the caption of a picture beside it."""
+    long_ones = [b for b in page.blocks[:400] if b.block_type == "paragraph" and len(b.text) > 90 and _usable(b) and not _HATNOTE_RE.match(b.text)]
+    name = {stem(t) for t in tokenize(_article_name(page))}
+    for b in long_ones[:12]:
+        start = b.text[:260]
+        if name and len(name & {stem(t) for t in tokenize(start)}) >= max(1, len(name) - 1) and re.search(r"\b(?:is|was|are|were)\b", b.text[:600]):
+            return b
+    return long_ones[0] if long_ones else None
+
+
+def naming_block(page: PageRecord) -> Block | None:
+    """The sentence saying whom the subject is named after."""
+    name = [t for t in tokenize(_article_name(page)) if len(t) >= 4]
+    best, best_s = None, 0.0
+    for i, b in enumerate(page.blocks[:900]):
+        if b.block_type == "heading" or b.table_id >= 0 or not _usable(b) or _HATNOTE_RE.match(b.text):
+            continue
+        for s in sentences(b.text):
+            m = _NAMING_RE.search(s)
+            if not m:
+                continue
+            after = s[m.start() : m.start() + 260]
+            people = re.findall(r"\b[A-Z][\w'’.-]+", after)
+            # Eiffel Tower / Gustave Eiffel; Chandra / Chandrasekhar: the names share their beginning.
+            shares = any(w.lower().startswith(t[:6]) for w in people for t in name)
+            whose = bool(re.search(r"\bit\b|\bits\b", s[: m.start() + 12], re.I)) or any(t in s[: m.start() + 30].lower() for t in name)
+            score = 3.0 * shares + 1.0 * whose + 0.5 * bool(people) - i / 900
+            if score > best_s:
+                best, best_s = b, score
+    return best if best_s >= 2.0 else None
 
 
 def is_person(page: PageRecord) -> bool:
@@ -91,7 +135,7 @@ def is_person(page: PageRecord) -> bool:
 def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRecord, float]]) -> list[Block]:
     """Encyclopedia page: its opening paragraph, the infobox rows asked for, two best passages."""
     want = {stem(t) for t in tokenize(plan_query(query).core)}
-    lead = next((b for b in page.blocks[:400] if b.block_type == "paragraph" and len(b.text) > 90 and _usable(b)), None)
+    lead = opening_paragraph(page)
     out: list[Block] = [lead] if lead is not None else []
     asked = [row for q_re, row in _FACT_FAMILIES if q_re.search(query)]
     if BIO_RE.search(query) or is_person(page):
@@ -108,17 +152,27 @@ def article_facts(page: PageRecord, query: str, scored: list[tuple[Block, PageRe
             facts.append(b)
         elif label & want & {stem(x) for x in _FACT_LABELS} or label & want and len(label) <= 2:
             facts.append(b)
-        if len(facts) >= 6:
-            break
+    if len(facts) > 6 or _WHEN_RE.search(query):
+        # A long infobox: rows of the asked kind that hold a date come before "Launch mass".
+        when = bool(_WHEN_RE.search(query))
+        def worth(b: Block) -> int:
+            label, value = [c for c in b.cells if c][:2]
+            return 2 * any(r.search(label) for r in asked) + 3 * (when and bool(_DATED_RE.search(value))) - 2 * bool(re.search(r"\b(?:mass|power|dimensions|weight|cost|website)\b", label, re.I))
+
+        facts = sorted(facts, key=lambda b: -worth(b))[:6]
     out += facts
+    if NAMESAKE_RE.search(query) and not is_person(page) and (named := naming_block(page)) is not None and named not in out:
+        out.insert(1 if lead is not None else 0, named)
     for b, _, _ in scored:
         if sum(1 for x in out if x.table_id < 0) >= 3:
             break
-        if b not in out and b.block_type != "heading" and b.table_id < 0 and _usable(b) and len(b.text) > 40:
+        if b not in out and b.block_type != "heading" and b.table_id < 0 and _usable(b) and len(b.text) > 40 and not _HATNOTE_RE.match(b.text):
             out.append(b)
     return out
 
 
+_WHEN_RE = re.compile(r"\b(?:years?|dates?|when|opening|dedication)\b", re.I)
+_DATED_RE = re.compile(r"\b(?:1[0-9]|20)\d{2}\b")
 _LABELLED_RE = re.compile(r"^(?:born|died|founded|residence|role|affiliation|prize\s+motivation|motivation|prize\s+share|awarded?|field|occupation|nationality)\b[^:]{0,60}:\s*\S", re.I)
 
 
@@ -413,12 +467,18 @@ def render_evidence(page: PageRecord, blocks: list[Block], query: str = "", whol
         elif b is blocks[0] and "wikipedia.org" in page.url:
             # The first sentences define the subject and carry birth and death years.
             sents = sentences(b.text)
-            lines.append(" ".join(sents[: max(1, next((i for i in range(1, len(sents) + 1) if len(" ".join(sents[:i])) > 380), len(sents)))]))
+            upto = max(1, next((i for i in range(1, len(sents) + 1) if len(" ".join(sents[:i])) > 380), len(sents)))
+            more = [s for s in sents[upto:] if _NAMING_RE.search(s)][:1] if NAMESAKE_RE.search(query) or not query else []
+            lines.append(" ".join([*sents[:upto], *more]))
         elif whole:
             lines.append(b.text)  # a clause cut from a rule can be the clause that decides
         else:
             lines.append(focus_sentences(b.text, query, 700 if plan_query(query).is_claim else 450))
     return "\n".join(lines)
+
+
+def _without_title(text: str, page: PageRecord) -> str:
+    return text.split("\n", 1)[1] if page.title and text.startswith(page.title + "\n") else text
 
 
 def open_evidence(page: PageRecord, slice_id: str, query: str = "") -> tuple[list[Block], str] | None:
@@ -428,6 +488,13 @@ def open_evidence(page: PageRecord, slice_id: str, query: str = "") -> tuple[lis
     if slice_id == "page":
         blocks = whole_short_page(page)
         return (blocks, render_evidence(page, blocks, query, whole=True)) if blocks else None
+    if (m := re.fullmatch(r"op-([\d_.]+)-(ev-[\d.]+)", slice_id or "")):
+        # A court's deciding sentences, then the passages around the subject.
+        first = open_sentences(page, "sen-" + m.group(1))
+        rest = open_evidence(page, m.group(2), query)
+        if not first or not rest:
+            return None
+        return first[0] + rest[0], first[1] + "\n" + _without_title(rest[1], page)
     m = re.fullmatch(r"ev-(\d+(?:\.\d+)*)(?:-([fesw]))?", slice_id or "")
     if not m:
         return None
@@ -507,7 +574,12 @@ def build_outline(page: PageRecord, query: str, content_of: Any, role: str | Non
         words = _ROLE_WORDS[role_class(as_role)[0]] if role_class(as_role) else plan_query(query).core
         digest = render_evidence(page, chosen, words)
         kind = "table" if all(b.block_type == "table_row" for b in chosen) else "section"
-        out.append(_item(evidence_id(chosen, as_role), kind, "Best evidence — " + slice_title(chosen[0]), digest))
+        picks = deciding_sentences(page, query) if as_role is None and cited_topic(query) and is_opinion(page) else []
+        if picks:
+            text = render_sentences(page, picks)
+            out.append(_item(f"op-{sentences_id(picks)[4:]}-{evidence_id(chosen)}", "section", "Court's own words — " + text.split("\n", 2)[1], text + "\n" + _without_title(digest, page)))
+        else:
+            out.append(_item(evidence_id(chosen, as_role), kind, "Best evidence — " + slice_title(chosen[0]), digest))
     tables: set[int] = set()
     for b, _, _ in scored:
         if len(out) > MAX_SIDE_SLICES:
