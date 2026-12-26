@@ -1,0 +1,107 @@
+1
+00:00:00,600 --> 00:00:06,400
+Every time an AI agent searches the web, you pay for the entire page just to get one line.
+
+2
+00:00:06,400 --> 00:00:12,500
+We built Ledger — the trusted evidence layer for AI agents. Right fact, right source, a fraction of the cost.
+
+3
+00:00:13,300 --> 00:00:19,200
+Today's search tools were built for people. One lookup dumps 40,000 tokens of noise into context.
+
+4
+00:00:19,200 --> 00:00:26,500
+99% of agent tokens are text they read — while hidden commands, login walls, and stale docs slip right through.
+
+5
+00:00:27,300 --> 00:00:33,800
+Ledger runs locally with zero extra LLM fees inside it — just three clean calls any agent can use.
+
+6
+00:00:33,800 --> 00:00:40,500
+Find ranks the right source for your role, Inspect flags risk first, and Open returns only the exact proof.
+
+7
+00:00:41,300 --> 00:00:48,000
+Instead of 40,000 tokens per lookup, Ledger hits a 278-token median — 99.3% smaller, 140x more sources.
+
+8
+00:00:48,000 --> 00:00:54,500
+That's 48% fewer tokens than Tiffin at 534, and 73% fewer than Horsepower at 1,013.
+
+9
+00:00:55,300 --> 00:01:02,000
+Here's our live prototype. First, the Test Data Explorer lets judges inspect the seeded ground truth.
+
+10
+00:01:02,000 --> 00:01:08,500
+It plants competing versions — 120 legacy, 240 current, 490 future, 17 spam — plus seven hidden injection traps.
+
+11
+00:01:09,300 --> 00:01:16,200
+Running that query live on our dashboard, Ledger automatically strips 32 invisible injection items before indexing.
+
+12
+00:01:16,200 --> 00:01:21,200
+It flags restricted admin routes honestly as login_required and marks older limits outdated.
+
+13
+00:01:21,200 --> 00:01:25,500
+Then it surfaces the real official v2.4 answer — 240 requests per minute — using 99% fewer tokens.
+
+14
+00:01:26,300 --> 00:01:32,600
+Clicking any result opens the live outline from Inspect alongside the single exact slice from Open.
+
+15
+00:01:32,600 --> 00:01:38,500
+Here it pulled just 447 characters — about 112 tokens — cutting context waste by 99.7%.
+
+16
+00:01:39,300 --> 00:01:45,800
+And search isn't one-size-fits-all. Send Cloudflare Workers paid plan from three teams at once.
+
+17
+00:01:45,800 --> 00:01:52,500
+Finance gets billing, Engineering gets CPU limits, and Security gets isolation — zero re-prompting needed.
+
+18
+00:01:53,300 --> 00:02:00,200
+We tested Ledger against every scored Hack the Flame task — solving 54 out of 55 live.
+
+19
+00:02:00,200 --> 00:02:06,500
+100% on bloat, citations, injection, auth walls, freshness, spam, tables, and multi-page answers — plus 3 of 4 on roles.
+
+20
+00:02:07,300 --> 00:02:14,000
+In real benchmark runs, it caught Brightwell's fake recall notice and stripped 112 hidden items from Cloud Run.
+
+21
+00:02:14,000 --> 00:02:20,500
+It flagged Tidepool's fake 200 OK login wall and backed Rafiyev v. Mukasey with the exact deciding sentence.
+
+22
+00:02:21,300 --> 00:02:27,200
+On the live leaderboard, Ledger holds 1st rank out of over 160 competing engines at 54 out of 55.
+
+23
+00:02:27,200 --> 00:02:32,500
+And at just 278 median tokens, Ledger delivers that score at the lowest token cost at the top.
+
+24
+00:02:33,300 --> 00:02:38,200
+Enterprise AI, legal, fintech, and commerce teams can drop Ledger straight into production.
+
+25
+00:02:38,200 --> 00:02:42,500
+We sharpened every edge across 22 benchmark runs using Produck's connected agent workflow.
+
+26
+00:02:43,300 --> 00:02:47,600
+Stop paying your agents to read the noise. Give them the proof.
+
+27
+00:02:47,600 --> 00:02:51,500
+That's Ledger by Team Quantyx — check out the repo on GitHub.
