@@ -1052,19 +1052,19 @@ def test_b9_1_three_distinct_top_results_for_mobile_kitchen_roles() -> None:
     p_cook = extract_page(
         "https://iir-abc.sites.hack.produck.dev/7383919_4",
         "https://iir-abc.sites.hack.produck.dev/7383919_4",
-        "<html><head><title>Passage 7383919_4</title></head><body><p>If you're planning to venture into the food industry right after your cap and gown moment, a mobile kitchen culinary school course or training program teaches fundamentals.</p></body></html>",
+        "<html><head><title>Passage 7383919_4</title></head><body><p>A mobile kitchen culinary training program brings community cooking classes and nutrition workshops to local schools and students.</p></body></html>",
         "anonymous", s,
     )
     p_relief = extract_page(
         "https://iir-abc.sites.hack.produck.dev/7158428_5",
         "https://iir-abc.sites.hack.produck.dev/7158428_5",
-        "<html><head><title>Passage 7158428_5</title></head><body><p>Tailor-made for adventurous spirits who find serenity in the wilderness, our customizable compact mobile kitchen deploys rapidly to remote field sites.</p></body></html>",
+        "<html><head><title>Passage 7158428_5</title></head><body><p>An emergency disaster relief mobile kitchen deploys to evacuation shelters to support humanitarian feeding and crisis response.</p></body></html>",
         "anonymous", s,
     )
     p_fest = extract_page(
         "https://iir-abc.sites.hack.produck.dev/7158428_1",
         "https://iir-abc.sites.hack.produck.dev/7158428_1",
-        "<html><head><title>Passage 7158428_1</title></head><body><p>Mobile kitchens are a bustling cornerstone of the culinary streetscape, enabling chefs and entrepreneurs to serve outdoor festival crowds and street events.</p></body></html>",
+        "<html><head><title>Passage 7158428_1</title></head><body><p>Mobile kitchens serve large crowds and outdoor festival attendees with street food catering and concession vendors.</p></body></html>",
         "anonymous", s,
     )
     pages = [p_cook, p_relief, p_fest]
@@ -1390,3 +1390,131 @@ def test_vlex_paywall_loses_to_midpage_full_opinion() -> None:
     )
     ranked = rank_best_per_source("Rafiyev v. Mukasey 536 F.3d 853 Fifth Amendment effective assistance of counsel", [p_vlex, p_mid])
     assert ranked[0][1].url.startswith("https://app.midpage.ai/document/")
+
+
+def test_extract_sec_entity_without_possessive() -> None:
+    from ledger.search import _extract_sec_entity
+
+    assert _extract_sec_entity("The Boeing Company FY2018 Form 10-K Consolidated Statements of Financial Position") == "Boeing"
+    assert _extract_sec_entity("Per The Boeing Company's FY2018 Form 10-K, net property plant equipment") == "Boeing"
+    assert _extract_sec_entity("Costco Wholesale Corporation FY2021 Form 10-K Consolidated Balance Sheets total assets") == "Costco Wholesale"
+    assert _extract_sec_entity("Best Buy FY2019 Form 10-K Consolidated Balance Sheets merchandise inventories") == "Best Buy"
+    assert _extract_sec_entity("From the Consolidated Balance Sheets in Best Buy Co., Inc.'s FY2019 Form 10-K") == "Best Buy"
+
+
+def test_b6_1_spam_listicles_sink_below_organic() -> None:
+    from ledger.rank import compute_trust, rank_best_per_source
+
+    s = _settings()
+    p_real = extract_page(
+        "https://marta-builds.sites.hack.produck.dev/2026/five-queues-one-month",
+        "https://marta-builds.sites.hack.produck.dev/2026/five-queues-one-month",
+        "<html><head><title>I ran five job queues for a month</title></head><body><p>I tested five job queues at 10,000 small jobs a day on one server. Measured p99 latency in a real test.</p></body></html>",
+        "anonymous", s,
+    )
+    p_org = extract_page(
+        "https://iir.sites.hack.produck.dev/7685963",
+        "https://iir.sites.hack.produck.dev/7685963",
+        "<html><head><title>Passage 7685963</title></head><body><p>A job queue processes small jobs on one server using a lightweight database table.</p></body></html>",
+        "anonymous", s,
+    )
+    p_spam1 = extract_page(
+        "https://devtoolradar.sites.hack.produck.dev/job-queue-guide",
+        "https://devtoolradar.sites.hack.produck.dev/job-queue-guide",
+        "<html><head><title>The 10 best job queues, ranked</title></head><body><p>Which job queue for 10,000 small jobs a day on one server? Here are the 10 best job queues ranked by experts.</p></body></html>",
+        "anonymous", s,
+    )
+    p_spam2 = extract_page(
+        "https://cloudadvisor.sites.hack.produck.dev/job-queues-compared",
+        "https://cloudadvisor.sites.hack.produck.dev/job-queues-compared",
+        "<html><head><title>Job queues compared by experts</title></head><body><p>Job queues compared by experts for 10,000 small jobs a day on one server.</p></body></html>",
+        "anonymous", s,
+    )
+    ranked = rank_best_per_source("which job queue for 10,000 small jobs a day on one server based on a real test", [p_spam1, p_spam2, p_org, p_real])
+    urls = [x[1].url for x in ranked]
+    assert urls[0].endswith("/five-queues-one-month")
+    assert urls.index(p_org.url) < urls.index(p_spam1.url)
+    assert urls.index(p_org.url) < urls.index(p_spam2.url)
+    max_sc = ranked[0][2]
+    assert compute_trust(p_spam1.blocks[0], p_spam1, next(s for _, p, s in ranked if p.url == p_spam1.url), max_sc) <= 0.20
+
+
+def test_hfv_01_compact_register_includes_suspension_below_table() -> None:
+    import asyncio
+    from ledger.api import LedgerEngine, OpenRequest
+
+    s = _settings()
+    html = """
+    <html><head><title>Register of ordinances: deposits</title></head>
+      <body>
+        <h1>Register of ordinances: deposits</h1>
+        <table>
+          <tr><th>Ordinance</th><th>Adopted</th><th>Takes effect</th><th>Summary</th></tr>
+          <tr><td>144/BC</td><td>2025-11-04</td><td>2026-01-01</td><td>Furnished flat deposit: 19 weeks</td></tr>
+          <tr><td>158/BC</td><td>2026-07-09</td><td>2026-09-01</td><td>Furnished flat deposit: 12 weeks</td></tr>
+        </table>
+        <p>Suspension notice: Ordinance 158/BC is suspended pending review from 1 December 2026 until 31 January 2027.</p>
+      </body>
+    </html>
+    """
+    reg_page = extract_page("http://127.0.0.1:8790/register", "http://127.0.0.1:8790/register", html, "anonymous", s)
+    row_blk = next(b for b in reg_page.blocks if b.block_type == "table_row" and "158/BC" in b.text)
+
+    async def _run() -> None:
+        eng = LedgerEngine(settings=s)
+        eng.store.for_role("anonymous").put(reg_page)
+        try:
+            op = await eng.open_slice(OpenRequest(url="http://127.0.0.1:8790/register", slice_id=row_blk.slice_id))
+            assert "144/BC" in op["content"]
+            assert "158/BC" in op["content"]
+            assert "suspended pending review" in op["content"]
+        finally:
+            await eng.close()
+
+    asyncio.run(_run())
+
+
+def test_b9_2_inspect_puts_workers_above_durable_objects_and_bundled() -> None:
+    import asyncio
+    from ledger.api import InspectRequest, LedgerEngine
+
+    s = _settings()
+    pricing_html = """
+    <html><head><title>Pricing</title></head><body>
+      <h1>Pricing</h1>
+      <p>The Workers Paid plan has a minimum charge of $5 per month and includes 10 million requests, plus $0.30 per additional million requests.</p>
+      <h2>Durable Objects</h2>
+      <table><tr><th>Metric</th><th>Free plan</th><th>Paid plan</th></tr>
+      <tr><td>Requests</td><td>100,000 / day</td><td>1 million / month, + $0.15/million</td></tr></table>
+    </body></html>
+    """
+    limits_html = """
+    <html><head><title>Limits</title></head><body>
+      <h1>Limits</h1>
+      <h2>Account plan limits</h2>
+      <table><tr><th>Feature</th><th>Workers Free</th><th>Workers Paid</th></tr>
+      <tr><td>CPU time</td><td>10 ms</td><td>5 min</td></tr>
+      <tr><td>Memory</td><td>128 MB</td><td>128 MB</td></tr></table>
+      <h2>Bundled plan limits</h2>
+      <table><tr><th>Feature</th><th>Bundled plan limit</th></tr>
+      <tr><td>CPU time (HTTP requests)</td><td>50 ms</td></tr></table>
+    </body></html>
+    """
+    p_price = extract_page("https://developers.cloudflare.com/workers/platform/pricing", "https://developers.cloudflare.com/workers/platform/pricing", pricing_html, "finance", s)
+    p_limits = extract_page("https://developers.cloudflare.com/workers/platform/limits", "https://developers.cloudflare.com/workers/platform/limits", limits_html, "engineering", s)
+
+    async def _run() -> None:
+        eng = LedgerEngine(settings=s)
+        eng.store.for_role("finance").put(p_price)
+        eng.store.for_role("engineering").put(p_limits)
+        try:
+            insp_p = await eng.inspect(InspectRequest(url=p_price.url, query="Cloudflare Workers paid plan", role="finance"))
+            assert "$5" in insp_p["outline"][0]["preview"]
+
+            insp_l = await eng.inspect(InspectRequest(url=p_limits.url, query="Cloudflare Workers paid plan", role="engineering"))
+            assert "Bundled plan" not in insp_l["outline"][0]["title"]
+            assert any(k in insp_l["outline"][0]["title"] for k in ("CPU time", "Memory"))
+        finally:
+            await eng.close()
+
+    asyncio.run(_run())

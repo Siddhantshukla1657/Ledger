@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx
 from lxml import html as lxml_html
@@ -17,12 +17,15 @@ from .extract import _is_official_page, compute_slice_id, normalize_text
 from .fresh import extract_date, extract_version, is_future_date
 from .models import Block, PageRecord
 
+_HTTP_SCHEMES = ("http://", "https://")
+_EMPTY_HTML = "<html><body></body></html>"
+_WORD_RE = re.compile(r"[a-z0-9]+")
 _CONTAINER_TAGS = {"li", "article", "section", "tr", "div"}
 _RESULT_CLASS_RE = re.compile(r"\b(?:result|item|entry|hit|card|serp|listing)\b", re.I)
 _SEARCH_PATH_RE = re.compile(r"^/(?:search|results)?/?$", re.I)
 _CASE_CITE_RE = re.compile(
     r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,2}\s+v\.\s+[A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,2})"
-    r"[^0-9]{0,12}(\d+\s+F\.(?:2d|3d|4th|Supp\.?(?:\s*[23]d)?)\s+\d+)",
+    r"[^0-9]{0,12}(\d+\s+(?:F\.(?:2d|3d|4th)|F\.\s*Supp\.?(?:\s*[23]d)?|U\.S\.)\s+\d+)",
     re.I,
 )
 _INLINE_URL_RE = re.compile(r"https?://\S+", re.I)
@@ -58,9 +61,23 @@ _ROLE_PATH_HINTS: dict[str, tuple[str, ...]] = {
     "engineering": ("limits", "runtime", "reference"),
     "developer": ("limits", "docs", "api", "reference"),
     "security": ("security-model", "security"),
-    "legal": ("app.midpage.ai/document/", "uscourts.gov", "law.cornell.edu", "govinfo.gov"),
+    "legal": ("static.case.law", "govinfo.gov", "uscourts.gov", "law.cornell.edu", "app.midpage.ai/document/"),
 }
-_PRIMARY_LEGAL_HOSTS = ("app.midpage.ai", "cases.justia.com", "law.cornell.edu", "govinfo.gov", "www.cafc.uscourts.gov")
+_PRIMARY_LEGAL_HOSTS = ("static.case.law", "www.govinfo.gov", "www.cafc.uscourts.gov", "law.cornell.edu", "cases.justia.com", "app.midpage.ai")
+_REPORTER_SLUGS: dict[str, str] = {
+    "f.3d": "f3d",
+    "f.2d": "f2d",
+    "f.4th": "f4th",
+    "u.s.": "us",
+    "f.supp.2d": "f-supp-2d",
+    "f.supp.3d": "f-supp-3d",
+    "f.supp.": "f-supp",
+    "f.supp": "f-supp",
+}
+_WIKI_FILLER_RE = re.compile(
+    r"\b(?:explorer\s+who\s+gave\s+(?:his|her|their)\s+name\s+to\s+the|the\s+person\s+whom\s+the|located\s+entirely\s+within|is\s+named\s+after|named\s+after|what\s+is|how\s+old\s+was|when\s+was|born|namesake)\b",
+    re.I,
+)
 _BLOCKED_OR_SECONDARY_HOSTS = (
     "vlex.com",
     "law.justia.com",
@@ -321,30 +338,29 @@ def build_role_serp_query(query: str, role: str | None = None) -> str | None:
 
 
 def _extract_sec_entity(query: str) -> str:
-    """Extract likely company name from a SEC filing query."""
+    """Extract likely company name from a SEC filing query (possessive or plain)."""
     q = query or ""
-    # Strip leading boilerplate like "From the Consolidated Balance Sheets in" before matching entity's
     cleaned_q = re.sub(
         r"\b(?:Consolidated\s+Balance\s+Sheets?|Consolidated\s+Statements?\s+of\s+Financial\s+Position|Form\s+10-[KQ]|Balance\s+Sheets?)\s+(?:in|of|for)\s+",
         " ",
         q,
         flags=re.I,
     )
-    m_poss = re.search(
-        r"(?:^|\b(?:per|from|in)\s+)(?:the\s+)?([A-Za-z0-9&.,\-\s]{1,50}?)(?:'s|\u2019s)\s+(?:FY\s*\d{4}|20\d{2}|Form\s+10)",
+    cleaned_q = re.sub(r"^\s*(?:Per|From|In)\s+(?:the\s+)?", "", cleaned_q, flags=re.I)
+    m_ent = re.search(
+        r"([A-Za-z0-9&.,\-\s]{2,55}?)(?:(?:'s|\u2019s)\s+)?\s*(?:FY\s*20\d{2}|20\d{2}\s+Form\s+10|Form\s+10-[KQ])",
         cleaned_q,
         re.I,
     )
-    if m_poss:
-        ent = m_poss.group(1)
+    if m_ent:
+        ent = m_ent.group(1)
     else:
         ent = re.sub(
-            r"\b(?:Per|From|the|FY\s*20\d{2}|20\d{2}|Form|10-K|10-Q|8-K|SEC|Consolidated|Balance|Sheets?|Statements?|of|Financial|Position|Total|Assets|Net|Property|Plant|Equipment|Merchandise|Inventories|Current|Give|What|was|were|in|millions|dollars|as|of|and|for)\b",
+            r"\b(?:FY\s*20\d{2}|20\d{2}|Form|10-K|10-Q|8-K|SEC|Consolidated|Balance|Sheets?|Statements?|of|Financial|Position|Total|Assets|Net|Property|Plant|Equipment|Merchandise|Inventories|Current|Give|What|was|were|in|millions|dollars|as|of|and|for)\b",
             " ",
             cleaned_q,
             flags=re.I,
         )
-    # Strip leading boilerplate like "Per", "From", "In", "The" and trailing entity suffixes
     ent = re.sub(
         r"\b(?:Per|From|In|The|Company|Corporation|Corp\.?|Inc\.?|Co\.?|LLC|Ltd\.?)\b",
         " ",
@@ -354,6 +370,107 @@ def _extract_sec_entity(query: str) -> str:
     ent = re.sub(r"[^A-Za-z0-9\s&]", " ", ent)
     words = [w for w in ent.split() if len(w) > 1]
     return " ".join(words[:3]).strip()
+
+
+def _extract_case_parties(case_name: str) -> list[str]:
+    parts = re.split(r"\s+v\.\s+", case_name, maxsplit=1, flags=re.I)
+    out: list[str] = []
+    for part in parts:
+        toks = [t for t in _WORD_RE.findall(part.lower()) if len(t) >= 3 and t not in ("inc", "corp", "llc", "ltd", "the")]
+        if toks:
+            out.append(toks[0])
+    return out
+
+
+def _search_caselaw(query: str) -> list[SearchCandidate]:
+    """Resolve official federal/US reporter opinions from Harvard Caselaw Access Project."""
+    m_case = _CASE_CITE_RE.search(query or "")
+    if not m_case:
+        return []
+    case_name = " ".join(m_case.group(1).split()).strip()
+    citation = " ".join(m_case.group(2).split()).strip()
+    m_parts = re.fullmatch(
+        r"(\d+)\s+(F\.\s*(?:2d|3d|4th|Supp\.?\s*(?:[23]d)?)|U\.S\.)\s+(\d+)",
+        citation,
+        re.I,
+    )
+    if not m_parts:
+        return []
+    vol, rep_raw, page_num = m_parts.group(1), re.sub(r"\s+", "", m_parts.group(2).lower()), int(m_parts.group(3))
+    slug = _REPORTER_SLUGS.get(rep_raw)
+    if not slug:
+        return []
+    parties = _extract_case_parties(case_name)
+    m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", query or "")
+    date_str = f"{m_yr.group(1)}-01-01" if m_yr else None
+
+    for seq in ("01", "02"):
+        url = f"https://static.case.law/{slug}/{vol}/html/{page_num:04d}-{seq}.html"
+        try:
+            resp = httpx.get(url, headers={"User-Agent": _SEC_UA}, timeout=6.0)
+        except Exception:
+            continue
+        if resp.status_code != 200 or not resp.text:
+            continue
+        low_txt = resp.text[:6000].lower()
+        if parties and not any(p in low_txt for p in parties):
+            continue
+        return [
+            SearchCandidate(
+                url=url,
+                title=f"{case_name}, {citation}",
+                snippet=f"Official reporter opinion text from Caselaw Access Project ({citation}).",
+                date=date_str,
+                rank_pos=0,
+            )
+        ]
+    return []
+
+
+def _search_wikipedia(query: str) -> list[SearchCandidate]:
+    """Query the public English Wikipedia search API for encyclopedic factual queries."""
+    q = " ".join((query or "").split()).strip()
+    if not q:
+        return []
+    compact = " ".join(_WIKI_FILLER_RE.sub(" ", q).split()).strip()
+    search_q = compact if (len(q.split()) > 6 and len(compact.split()) >= 2) else q
+    try:
+        resp = httpx.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": search_q,
+                "format": "json",
+                "srlimit": 3,
+            },
+            headers={"User-Agent": _SEC_UA},
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return []
+        items = resp.json().get("query", {}).get("search", [])
+    except Exception:
+        return []
+
+    out: list[SearchCandidate] = []
+    for idx, item in enumerate(items[:3]):
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        snip_raw = re.sub(r"<[^>]+>", " ", str(item.get("snippet") or ""))
+        snip = normalize_text(snip_raw) or title
+        url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='/:()%')}"
+        out.append(
+            SearchCandidate(
+                url=url,
+                title=f"{title} - Wikipedia",
+                snippet=snip[:600],
+                date=None,
+                rank_pos=idx,
+            )
+        )
+    return out
 
 
 def _search_sec_edgar(query: str) -> list[SearchCandidate]:
@@ -500,8 +617,11 @@ def _candidate_fetch_priority(cand: SearchCandidate, role: str | None = None) ->
     # Demote generic Midpage directory pages (e.g. /cases/nywd)
     if host == "app.midpage.ai" and path.startswith("/cases/"):
         return (3, cand.rank_pos)
-    if host == "app.midpage.ai" and path.startswith("/document/"):
+    # Official reporter HTML and government court PDFs always lead legal sources
+    if host in ("static.case.law", "www.govinfo.gov", "www.cafc.uscourts.gov"):
         return (-1, cand.rank_pos)
+    if host == "app.midpage.ai" and path.startswith("/document/"):
+        return (0, cand.rank_pos)
 
     is_primary_docs = (
         host.startswith(("developers.", "docs."))
@@ -539,8 +659,8 @@ def web_search_ddgs(
     candidates: list[SearchCandidate] = []
     seen_urls: set[str] = set()
 
-    # Prepend authoritative structured API discoveries (SEC EDGAR EFTS & ACL Anthology)
-    official_cands = _search_sec_edgar(query) + _search_acl_anthology(query)
+    # Prepend authoritative structured API discoveries (SEC EDGAR EFTS, ACL Anthology, Harvard Caselaw)
+    official_cands = _search_sec_edgar(query) + _search_acl_anthology(query) + _search_caselaw(query)
     for official_cand in official_cands:
         norm = normalize_url(official_cand.url)
         if norm not in seen_urls:
@@ -550,6 +670,14 @@ def web_search_ddgs(
     if official_cands:
         candidates.sort(key=lambda c: _candidate_fetch_priority(c, role))
         return candidates[:max_results]
+
+    r_low = (role or "").strip().lower()
+    if not _CASE_CITE_RE.search(query or "") and (not r_low or r_low == "anonymous"):
+        for wiki_cand in _search_wikipedia(query):
+            norm = normalize_url(wiki_cand.url)
+            if norm not in seen_urls:
+                seen_urls.add(norm)
+                candidates.append(wiki_cand)
 
     ddgs_cls = None
     try:
@@ -582,9 +710,25 @@ def web_search_ddgs(
             if not isinstance(r, dict):
                 continue
             href = str(r.get("href") or r.get("url") or "").strip()
-            if not href.startswith(("http://", "https://")):
+            if not href.startswith(_HTTP_SCHEMES):
                 continue
             norm = normalize_url(href)
+            # Upgrade govinfo details page to direct PDF opinion when available
+            m_gov = re.search(r"govinfo\.gov/app/details/(USCOURTS-[A-Za-z0-9\-]+)", norm, re.I)
+            if m_gov:
+                pkg = m_gov.group(1)
+                pdf_url = f"https://www.govinfo.gov/content/pkg/{pkg}/pdf/{pkg}-0.pdf"
+                if pdf_url not in seen_urls:
+                    seen_urls.add(pdf_url)
+                    candidates.append(
+                        SearchCandidate(
+                            url=pdf_url,
+                            title=normalize_text(str(r.get("title") or ""))[:200] or pkg,
+                            snippet=normalize_text(str(r.get("body") or r.get("snippet") or ""))[:600],
+                            date=None,
+                            rank_pos=len(candidates),
+                        )
+                    )
             if norm in seen_urls:
                 continue
             title = normalize_text(str(r.get("title") or "")) or norm
@@ -665,7 +809,7 @@ def candidate_to_fallback_page(
     text = cand.snippet or cand.title or cand.url
     hpath = [cand.title] if cand.title and cand.title != text else []
     sid = compute_slice_id("paragraph", hpath, [], text.lower(), 0)
-    empty_tree = lxml_html.fromstring("<html><body></body></html>")
+    empty_tree = lxml_html.fromstring(_EMPTY_HTML)
     is_off = _is_official_page(cand.url, empty_tree, cand.title)
     blk_date = cand.date or extract_date(text)
     blk_ver = extract_version(text) or extract_version(cand.title)

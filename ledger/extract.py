@@ -16,6 +16,7 @@ from .models import Block, LinkRef, PageRecord, WarningItem
 from .safety import detect_command_like_text, sanitize_tree, strip_invisible_unicode
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_EMPTY_HTML = "<html><body></body></html>"
 _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _SECTION_TITLE_RE = re.compile(
     r"^(?:ITEM\s+\d+[A-Z]?\.|NOTE\s+\d+|CONSOLIDATED\s+(?:STATEMENTS?|BALANCE\s+SHEETS?)|STATEMENTS?\s+OF\s+|BALANCE\s+SHEETS?|PART\s+[IVX]+)\b",
@@ -357,12 +358,16 @@ def extract_page(
     """Parse HTML, sanitize hidden/unsafe nodes, and produce ordered blocks."""
     cleaned_html = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", raw_html or "", count=1, flags=re.I)
     try:
-        tree = lxml_html.fromstring(cleaned_html or "<html><body></body></html>")
+        tree = lxml_html.fromstring(cleaned_html or _EMPTY_HTML)
     except Exception:
-        tree = lxml_html.fromstring("<html><body></body></html>")
+        tree = lxml_html.fromstring(_EMPTY_HTML)
 
     title_nodes = tree.xpath("//title/text()")
     title = normalize_text(" ".join(title_nodes)) if title_nodes else ""
+    if not title:
+        fallback_nodes = tree.xpath("//*[contains(@class,'parties') or self::h1 or self::h4][1]")
+        if fallback_nodes:
+            title = normalize_text(fallback_nodes[0].text_content() or "")[:160]
 
     # Canonical URL check
     canonical_hrefs = tree.xpath("//link[@rel='canonical']/@href")
@@ -587,7 +592,7 @@ def extract_pdf_page(
     title = fallback_stem
     page_date: str | None = None
     page_version: str | None = None
-    empty_tree = lxml_html.fromstring("<html><body></body></html>")
+    empty_tree = lxml_html.fromstring(_EMPTY_HTML)
     is_official = _is_official_page(final_url, empty_tree, title)
 
     blocks: list[Block] = []
@@ -665,7 +670,7 @@ def extract_pdf_page(
         )
         pos += 1
 
-    max_pages = 40
+    max_pages = 20
     parsed_with_fitz = False
     try:
         import fitz  # type: ignore
@@ -690,7 +695,7 @@ def extract_pdf_page(
             use_find_tables = len(doc) <= 12
             for p_idx in range(min(len(doc), max_pages)):
                 pno = p_idx + 1
-                hpath = [title, f"Page {pno}"]
+                hpath = [f"Page {pno}"]
                 pdf_page = doc[p_idx]
                 table_bboxes: list[tuple[float, float, float, float]] = []
 

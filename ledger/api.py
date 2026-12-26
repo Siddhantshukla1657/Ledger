@@ -40,6 +40,8 @@ from .search import (
 from .trace import TraceEvent, TraceLog
 
 CONTRACT = "agent-search/1"
+_HTTP_SCHEMES = ("http://", "https://")
+_INVALID_JSON_MSG = "Could not parse JSON request body."
 
 
 class FreshnessSpec(BaseModel):
@@ -183,13 +185,23 @@ def _find_summary_table_text(
     return "\n".join(lines)
 
 
-def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 3600) -> str:
-    """Return coherent whole-table, compact-page, or section context around target."""
+def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 1800) -> str:
+    """Return coherent compact-page, whole-table, or section context around target."""
     if not page.blocks:
         return target.text
 
-    # Table row -> return the entire contiguous table sharing heading_path & table_headers
+    safe_blocks = [b for b in page.blocks if not _is_live_flagged(b)]
+    if not safe_blocks:
+        return target.text
+
+    # Compact pages (e.g., short register + suspension notice, recall notice, statute) -> full clean page
+    total_chars = sum(len(b.text) + 1 for b in safe_blocks)
+    if total_chars <= 2200:
+        return "\n".join(b.text for b in safe_blocks)
+
+    # Table row on larger page -> contiguous table sharing heading_path & table_headers
     if target.block_type == "table_row":
+        tbl_max = 2600
         idx = next((i for i, b in enumerate(page.blocks) if b.slice_id == target.slice_id), -1)
         if idx >= 0:
             lo = idx
@@ -211,25 +223,16 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 3600
             tbl_blocks = [b for b in page.blocks[lo : hi + 1] if not _is_live_flagged(b)]
             if target in tbl_blocks:
                 t_pos = tbl_blocks.index(target)
-                tbl_text = _window_around_target(tbl_blocks, t_pos, max_chars)
+                tbl_text = _window_around_target(tbl_blocks, t_pos, tbl_max)
                 if len(tbl_text) < 700 and target.heading_path:
                     summary_text = _find_summary_table_text(
-                        page, target, max_chars - len(tbl_text) - 2
+                        page, target, tbl_max - len(tbl_text) - 2
                     )
                     if summary_text:
                         return f"{tbl_text}\n\n{summary_text}"
                 return tbl_text
 
-    safe_blocks = [b for b in page.blocks if not _is_live_flagged(b)]
-    if not safe_blocks:
-        return target.text
-
-    # Compact pages (e.g., short blog post, recall notice, statute) -> return full clean page
-    total_chars = sum(len(b.text) + 1 for b in safe_blocks)
-    if total_chars <= 2800:
-        return "\n".join(b.text for b in safe_blocks)
-
-    # Larger pages -> coherent section matching heading_path (or prefix if target is a heading)
+    # Larger prose pages -> coherent section matching heading_path (or prefix if target is a heading)
     hp = list(target.heading_path)
     if target.block_type == "heading" and hp:
         sec_blocks = [b for b in safe_blocks if b.heading_path[: len(hp)] == hp]
@@ -249,8 +252,8 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 3600
             sec_blocks = sub_blocks
             sec_len = sum(len(b.text) + 1 for b in sec_blocks)
 
-    # If section is very short (< 400 chars), include +/- 1 safe neighbor block
-    if sec_len < 400:
+    # Single-block or very short prose slice -> include +/- 1 safe neighbor block
+    if (len(sec_blocks) == 1 and sec_len < 1200) or sec_len < 400:
         first_idx = safe_blocks.index(sec_blocks[0])
         last_idx = safe_blocks.index(sec_blocks[-1])
         if first_idx > 0:
@@ -260,7 +263,21 @@ def _expand_slice_content(page: PageRecord, target: Block, max_chars: int = 3600
         sec_blocks = safe_blocks[first_idx : last_idx + 1]
 
     t_pos = sec_blocks.index(target) if target in sec_blocks else 0
-    return _window_around_target(sec_blocks, t_pos, max_chars)
+    result = _window_around_target(sec_blocks, t_pos, max_chars)
+    # On 2-level docs sections (e.g. Pricing > Workers), include concise top-level intro carrying plan minimum/price
+    if len(hp) == 2 and "minimum" not in result.lower() and len(result) < max_chars - 120:
+        intro_blocks = [
+            b for b in safe_blocks
+            if b.heading_path == hp[:1]
+            and b.block_type == "paragraph"
+            and "$" in b.text
+            and len(b.text) <= 600
+        ]
+        if intro_blocks:
+            prefix = intro_blocks[0].text
+            if len(prefix) + 2 + len(result) <= 2200:
+                result = f"{prefix}\n\n{result}"
+    return result
 
 
 def _is_large_source_url(url: str) -> bool:
@@ -811,7 +828,7 @@ class LedgerEngine:
         deadline: Deadline,
         account: AccountCreds | None = None,
     ) -> tuple[PageRecord | None, list[WarningItem]]:
-        if not url or not url.startswith(("http://", "https://")):
+        if not url or not url.startswith(_HTTP_SCHEMES):
             return None, [WarningItem(kind="invalid_url", detail="Expected an HTTP(S) URL.")]
 
         if explicit_role or (account and account.has_auth()):
@@ -865,10 +882,13 @@ class LedgerEngine:
 
         warnings.extend(page.warnings)
         blocks = list(page.blocks)
-        # If query is supplied, rank best-matching blocks first while preserving original position metadata
+        # If query is supplied, rank best-matching blocks first with mild document-position prior on short HTML docs only
         if req.query and req.query.strip():
+            insp_role = req.role or page.role
+            pos_weight = 0.0 if _is_large_source_url(page.url) else 0.012
             scored_map = {
-                blk.slice_id: sc for blk, _, sc in score_blocks(req.query, [page], role=page.role)
+                blk.slice_id: sc * (1.0 / (1.0 + pos_weight * blk.position))
+                for blk, _, sc in score_blocks(req.query, [page], role=insp_role)
             }
             ranked_blocks = sorted(
                 blocks,
@@ -1051,7 +1071,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "contract": CONTRACT,
                     "results": [],
-                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": _INVALID_JSON_MSG}],
                 }
             )
         return JSONResponse(await engine.find(req))
@@ -1066,7 +1086,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "contract": CONTRACT,
                     "outline": [],
-                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": _INVALID_JSON_MSG}],
                 }
             )
         return JSONResponse(await engine.inspect(req))
@@ -1084,7 +1104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "kind": "section",
                     "content": "",
                     "date": None,
-                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": _INVALID_JSON_MSG}],
                 }
             )
         return JSONResponse(await engine.open_slice(req))
