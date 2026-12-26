@@ -7,7 +7,7 @@
 .EXAMPLE
     .\run-bench.ps1 -Seed 99
 .EXAMPLE
-    .\run-bench.ps1 -Mode practice -Name "Siddhant" -Pass "YOUR_TEAM_PASS" -EngineName "Ledger"
+    .\run-bench.ps1 -Mode practice -Name "Raunak Kumar Gupta" -EngineName "Quantyx - Ledger"
 #>
 param(
     [ValidateSet("check", "practice", "final")]
@@ -72,7 +72,6 @@ if (-not $EngineCmd) {
 
 if ($Mode -in @("practice", "final") -and -not $Resume) {
     if (-not $Name) { throw "Set -Name for MODE=$Mode (or pass -Resume)." }
-    if (-not $Pass) { throw "Set -Pass for MODE=$Mode (or pass -Resume)." }
 }
 
 Push-Location -LiteralPath $RepoRoot

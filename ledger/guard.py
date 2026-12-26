@@ -66,6 +66,7 @@ def cap_inspect_response(payload: dict[str, Any], max_bytes: int) -> dict[str, A
         warnings = list(payload.get("warnings", []))
         warnings.append(
             {
+                "code": "partial",
                 "kind": "truncated",
                 "detail": "Outline trimmed to fit the 64 KB response limit.",
             }
@@ -85,6 +86,7 @@ def cap_open_response(payload: dict[str, Any], max_bytes: int) -> dict[str, Any]
     warnings = list(payload.get("warnings", []))
     warnings.append(
         {
+            "code": "partial",
             "kind": "truncated",
             "detail": "Block content trimmed at a safe boundary to fit the 256 KB limit.",
         }

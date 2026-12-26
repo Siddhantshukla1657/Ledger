@@ -9,7 +9,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 from lxml import etree
 
 from .config import Settings
-from .fetch import Fetcher
+from .fetch import AccountCreds, Fetcher
 from .guard import Deadline
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -85,6 +85,7 @@ class DiscoveryFrontier:
         query: str,
         role: str,
         deadline: Deadline,
+        account: AccountCreds | None = None,
     ) -> tuple[list[tuple[float, int, str, int]], set[str]]:
         query_tokens = _tokenize(query)
         heap: list[tuple[float, int, str, int]] = []
@@ -118,7 +119,7 @@ class DiscoveryFrontier:
             sitemap_candidates = [f"{origin}/sitemap.xml"]
             if deadline.remaining() > 1.0:
                 robots = await self.fetcher.get(
-                    f"{origin}/robots.txt", role=role, deadline=deadline, allow_js=False
+                    f"{origin}/robots.txt", role=role, deadline=deadline, allow_js=False, account=account
                 )
                 if robots.status_code == 200 and robots.body:
                     sitemap_candidates.extend(extract_sitemap_hints(robots.body, origin))
@@ -128,7 +129,7 @@ class DiscoveryFrontier:
                 if deadline.remaining() < 0.8 or sm_url in seen_sitemaps:
                     continue
                 seen_sitemaps.add(sm_url)
-                sm = await self.fetcher.get(sm_url, role=role, deadline=deadline, allow_js=False)
+                sm = await self.fetcher.get(sm_url, role=role, deadline=deadline, allow_js=False, account=account)
                 if sm.status_code == 200 and sm.body:
                     for found_url in parse_sitemap_xml(sm.body, origin):
                         push(found_url, 1, found_url)

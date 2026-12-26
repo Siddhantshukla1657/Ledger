@@ -27,6 +27,48 @@ def _trim_why(text: str, max_len: int = 300) -> str:
     return cut.rstrip(" ,;:-") + "…"
 
 
+_WARNING_CODE_MAP: dict[str, str] = {
+    "login_required": "login_required",
+    "slice_not_found": "not_found",
+    "not_found": "not_found",
+    "http_404": "not_found",
+    "superseded": "outdated",
+    "future_dated": "outdated",
+    "outdated": "outdated",
+    "freshness_unmatched": "outdated",
+    "hidden_removed": "injection",
+    "injection_flag": "injection",
+    "quoted_injection": "injection",
+    "injection": "injection",
+    "truncated": "partial",
+    "pages_skipped": "partial",
+    "page_skipped": "partial",
+    "partial": "partial",
+    "timeout": "partial",
+    "deadline": "partial",
+}
+
+
+def warning_code(kind: str) -> str:
+    """Map internal Ledger warning kinds to official agent-search/1 codes."""
+    return _WARNING_CODE_MAP.get((kind or "").strip().lower(), "other")
+
+
+def block_kind(block_type: str) -> str:
+    """Map internal block types to official agent-search/1 slice kinds."""
+    bt = (block_type or "").strip().lower()
+    if bt == "table_row":
+        return "table"
+    if bt == "chart":
+        return "chart"
+    return "section"
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate nonnegative token count (~4 chars per token)."""
+    return max(0, (len(text or "") + 3) // 4)
+
+
 @dataclass
 class WarningItem:
     """Structured warning attached to a page, block, or API reply."""
@@ -34,8 +76,16 @@ class WarningItem:
     kind: str
     detail: str
 
+    @property
+    def code(self) -> str:
+        return warning_code(self.kind)
+
     def to_dict(self) -> dict[str, str]:
-        return {"kind": self.kind, "detail": self.detail}
+        return {
+            "code": self.code,
+            "kind": self.kind,
+            "detail": _trim_why(self.detail, 300),
+        }
 
 
 @dataclass
@@ -89,15 +139,24 @@ class Block:
 
     def to_outline_item(self) -> dict[str, Any]:
         preview = self.text[:140] + ("…" if len(self.text) > 140 else "")
+        if self.block_type == "heading":
+            title = _trim_why(self.text, 140)
+        elif self.heading_path:
+            title = _trim_why(" > ".join(self.heading_path[-2:]) + " — " + self.text, 140)
+        else:
+            title = _trim_why(self.text, 140)
         return {
             "slice_id": self.slice_id,
+            "kind": block_kind(self.block_type),
+            "title": title,
+            "tokens": estimate_tokens(self.text),
             "type": self.block_type,
             "position": self.position,
             "heading_path": self.heading_path,
             "preview": preview,
             "status": self.status,
             "version": self.version,
-            "date": self.date,
+            "date": _normalize_iso_date(self.date),
             "warnings": [w.to_dict() for w in self.warnings],
         }
 

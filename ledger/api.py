@@ -13,10 +13,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import Settings
+from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
 from .extract import extract_page
-from .fetch import Fetcher, normalize_role
+from .fetch import AccountCreds, Fetcher, normalize_role
 from .fresh import analyze_freshness
 from .guard import (
     Deadline,
@@ -25,7 +25,7 @@ from .guard import (
     cap_open_response,
 )
 from .index import IndexStore
-from .models import PageRecord, WarningItem
+from .models import PageRecord, WarningItem, _normalize_iso_date, block_kind
 from .rank import compute_trust, rank_best_per_source, score_blocks
 from .trace import TraceEvent, TraceLog
 
@@ -126,9 +126,16 @@ class LedgerEngine:
         self,
         url: str,
         role: str,
+        index_role: str,
         deadline: Deadline,
+        account: AccountCreds | None = None,
     ) -> tuple[PageRecord | None, WarningItem | None]:
-        res = await self.fetcher.get(url, role=role, deadline=deadline)
+        res = await self.fetcher.get(url, role=role, deadline=deadline, account=account)
+        if res.login_required:
+            return None, WarningItem(
+                kind="login_required",
+                detail=f"Authentication required for {url}.",
+            )
         if res.error_reason or not res.body:
             return None, WarningItem(
                 kind="page_skipped",
@@ -148,12 +155,14 @@ class LedgerEngine:
             self.settings,
             res.rendered_with_js,
         )
-        self.store.for_role(role).put(page)
+        self.store.for_role(index_role).put(page)
         return page, None
 
     async def find(self, req: FindRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
         role = _effective_role(req.role, req.account)
+        acct = AccountCreds.from_raw(req.account)
+        index_role = f"{role}__{acct.cache_key()}" if (acct and acct.has_auth()) else role
         query = (req.query or "").strip()
         warnings: list[WarningItem] = []
         dropped_total = 0
@@ -176,14 +185,16 @@ class LedgerEngine:
             if s.startswith(("http://", "https://")):
                 self.settings.allow_seed(s)
 
-        role_idx = self.store.for_role(role)
+        request_origins = {o for s in seeds if (o := _origin_of(s))}
+        role_idx = self.store.for_role(index_role)
 
         if seeds:
             q_tokens = _tokenize(query)
-            heap, seen = await self.frontier.seed_queue(seeds, query, role, deadline)
+            heap, seen = await self.frontier.seed_queue(seeds, query, role, deadline, account=acct)
             fetched_count = 0
             seq = len(seen) + 1000
             skipped_count = 0
+            login_warn_urls: set[str] = set()
 
             while heap and fetched_count < self.settings.max_pages and deadline.remaining() > 0.4:
                 _, _, cur_url, depth = heapq.heappop(heap)
@@ -192,10 +203,15 @@ class LedgerEngine:
                     page = existing
                     skip_warn = None
                 else:
-                    page, skip_warn = await self._fetch_and_index(cur_url, role, deadline)
+                    page, skip_warn = await self._fetch_and_index(cur_url, role, index_role, deadline, account=acct)
                 fetched_count += 1
                 if skip_warn is not None:
-                    skipped_count += 1
+                    if skip_warn.kind == "login_required":
+                        if cur_url not in login_warn_urls:
+                            login_warn_urls.add(cur_url)
+                            warnings.append(skip_warn)
+                    else:
+                        skipped_count += 1
                     continue
                 assert page is not None
                 dropped_total += page.dropped_hidden_count
@@ -209,6 +225,9 @@ class LedgerEngine:
                             continue
                         norm_lk = normalize_url(lk.url)
                         if norm_lk in seen:
+                            continue
+                        lk_origin = _origin_of(norm_lk)
+                        if request_origins and lk_origin not in request_origins:
                             continue
                         if not self.settings.is_origin_allowed(norm_lk):
                             continue
@@ -327,16 +346,18 @@ class LedgerEngine:
         url: str,
         explicit_role: str | None,
         deadline: Deadline,
+        account: AccountCreds | None = None,
     ) -> tuple[PageRecord | None, list[WarningItem]]:
         if not url or not url.startswith(("http://", "https://")):
             return None, [WarningItem(kind="invalid_url", detail="Expected an HTTP(S) URL.")]
 
-        if explicit_role:
+        if explicit_role or (account and account.has_auth()):
             role = normalize_role(explicit_role)
-            existing = self.store.for_role(role).get(url)
+            index_role = f"{role}__{account.cache_key()}" if (account and account.has_auth()) else role
+            existing = self.store.for_role(index_role).get(url)
             if existing is not None:
                 return existing, []
-            page, err_warn = await self._fetch_and_index(url, role, deadline)
+            page, err_warn = await self._fetch_and_index(url, role, index_role, deadline, account=account)
             return page, ([err_warn] if err_warn else [])
 
         # Unscoped /inspect or /open policy (docs/architecture.md §8)
@@ -347,15 +368,16 @@ class LedgerEngine:
             return None, warns
 
         # Rebuild page on demand as anonymous if not yet in memory
-        page, err_warn = await self._fetch_and_index(url, "anonymous", deadline)
+        page, err_warn = await self._fetch_and_index(url, "anonymous", "anonymous", deadline)
         return page, ([err_warn] if err_warn else warns)
 
     async def inspect(self, req: InspectRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
+        acct = AccountCreds.from_raw(req.account)
         explicit_role = req.role or (
-            _effective_role(None, req.account) if req.account is not None else None
+            _effective_role(None, req.account) if req.account is not None and not (acct and acct.has_auth()) else None
         )
-        page, warnings = await self._resolve_page(req.url, explicit_role, deadline)
+        page, warnings = await self._resolve_page(req.url, explicit_role, deadline, account=acct)
 
         if page is None:
             payload = {
@@ -420,17 +442,20 @@ class LedgerEngine:
 
     async def open_slice(self, req: OpenRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
+        acct = AccountCreds.from_raw(req.account)
         explicit_role = req.role or (
-            _effective_role(None, req.account) if req.account is not None else None
+            _effective_role(None, req.account) if req.account is not None and not (acct and acct.has_auth()) else None
         )
-        page, warnings = await self._resolve_page(req.url, explicit_role, deadline)
+        page, warnings = await self._resolve_page(req.url, explicit_role, deadline, account=acct)
 
         if page is None:
             payload = {
                 "contract": CONTRACT,
                 "url": req.url,
                 "slice_id": req.slice_id,
+                "kind": "section",
                 "content": "",
+                "date": None,
                 "warnings": [w.to_dict() for w in warnings],
             }
             payload = cap_open_response(payload, self.settings.open_max_bytes)
@@ -448,7 +473,9 @@ class LedgerEngine:
                 "contract": CONTRACT,
                 "url": page.url,
                 "slice_id": req.slice_id,
+                "kind": "section",
                 "content": "",
+                "date": None,
                 "warnings": [w.to_dict() for w in warnings],
             }
             payload = cap_open_response(payload, self.settings.open_max_bytes)
@@ -459,12 +486,13 @@ class LedgerEngine:
             "contract": CONTRACT,
             "url": page.url,
             "slice_id": target.slice_id,
+            "kind": block_kind(target.block_type),
             "type": target.block_type,
             "position": target.position,
             "heading_path": target.heading_path,
             "table_headers": target.table_headers,
             "version": target.version,
-            "date": target.date,
+            "date": _normalize_iso_date(target.date),
             "status": target.status,
             "content": target.text,
             "names": target.names,
@@ -519,7 +547,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "contract": CONTRACT,
                     "results": [],
-                    "warnings": [{"kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
                 }
             )
         return JSONResponse(await engine.find(req))
@@ -534,7 +562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "contract": CONTRACT,
                     "outline": [],
-                    "warnings": [{"kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
                 }
             )
         return JSONResponse(await engine.inspect(req))
@@ -549,8 +577,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "contract": CONTRACT,
                     "slice_id": "",
+                    "kind": "section",
                     "content": "",
-                    "warnings": [{"kind": "invalid_request", "detail": "Could not parse JSON request body."}],
+                    "date": None,
+                    "warnings": [{"code": "other", "kind": "invalid_request", "detail": "Could not parse JSON request body."}],
                 }
             )
         return JSONResponse(await engine.open_slice(req))
