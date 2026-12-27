@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 import heapq
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urldefrag, parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import unquote, urldefrag, parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -35,7 +37,7 @@ from .guard import (
 )
 from .index import IndexStore
 from .models import Block, PageRecord, WarningItem, _normalize_iso_date, _trim_why, block_kind
-from .providers import BIO_RE, NAMESAKE_RE, ROLE_PAGE_RE, role_class, same_page_key
+from .providers import BIO_RE, NAMESAKE_RE, ROLE_PAGE_RE, flight_lists, role_class, same_page_key
 from .query import plan_query
 from .rank import compute_trust, on_topic_pages, rank_best_per_source, role_searches, sibling_urls, stem, tokenize
 from . import thin
@@ -121,7 +123,7 @@ def _write_debug_log(endpoint: str, req_raw: Any, resp: dict[str, Any]) -> None:
         pass
 
 
-BUILD = "round18"  # shown by /health, so you can see which version is running
+BUILD = "round21"  # shown by /health, so you can see which version is running
 
 
 class FreshnessSpec(BaseModel):
@@ -235,6 +237,49 @@ def _effective_role(role: str | None, account: dict[str, Any] | str | None) -> s
 
 _NAMESAKE_Q_RE = re.compile(r"\b(?:namesakes?|named\s+(?:after|for|in\s+hono)|eponym|(?:gave|gives?|lent)\s+(?:his|her|its|their)\s+names?\s+to|(?:after|for)\s+whom|bears?\s+(?:his|her|the)\s+name)", re.I)
 _NAMED_AFTER_RE = re.compile(r"\bnam(?:ed|esake)\b.{0,60}?\b(?:after|for|hono)|\bnamesake\b|\beponym", re.I)
+
+
+def is_disambiguation(page: PageRecord) -> bool:
+    return "wikipedia.org" in page.url and any(re.search(r"\bmay\s+(?:also\s+)?refer\s+to\b", b.text) for b in page.blocks[:12])
+
+
+_SAME_THING = {stem(a): stem(b) for a, b in {
+    "maiden": "first", "eva": "spacewalk", "extravehicular": "spacewalk", "woman": "female", "women": "female", "manned": "crewed", "moon": "lunar", "circumlunar": "lunar",
+    "docked": "docking", "us": "american", "rover": "rover", "lrv": "rover", "aborted": "abort", "u.s": "american",
+}.items()}
+
+
+def _plain_words(text: str) -> set[str]:
+    return {_SAME_THING.get(s, s) for t in tokenize(text) if (s := stem(t))}
+
+
+def described_rows(query: str, page: PageRecord, n: int = 2) -> list[Block]:
+    """Rows of a list ("List of Apollo missions") whose own description fits the question best."""
+    rows = [b for b in page.blocks if b.block_type == "table_row" and b.links and len([c for c in b.cells if c]) >= 3]
+    if len(rows) < 6:
+        return []
+    want = _plain_words(plan_query(query).core)
+    seen = [(b, _plain_words(b.text) & want) for b in rows]
+    df = Counter(w for _, ws in seen for w in ws)
+    scored = [(sum(math.log(1 + len(rows) / df[w]) for w in ws), -i, b) for i, (b, ws) in enumerate(seen) if len(ws) >= 2]
+    scored.sort(key=lambda r: (-r[0], -r[1]))
+    return [b for s, _, b in scored[:n] if s >= 0.6 * scored[0][0] and s >= 3.0]
+
+
+_FLIGHT_LINK_RE = re.compile(r"/wiki/(?:Apollo_\d+|Gemini_\w+|STS-\w+|Mercury-\w+)$")
+
+
+def described_flights(query: str, pages: list[PageRecord]) -> list[str]:
+    """The flights a question describes, by way of the programme's own list."""
+    lists = {normalize_url(u) for u in flight_lists(query)}
+    out: list[str] = []
+    for page in pages:
+        if normalize_url(page.url) in lists:
+            for row in described_rows(query, page):
+                link = next((lk.url for lk in row.links if _FLIGHT_LINK_RE.search(lk.url)), "")
+                if link and link not in out:
+                    out.append(link)
+    return out[:3]
 
 
 def second_hop_urls(query: str, pages: list[PageRecord], limit: int = 4) -> list[str]:
@@ -440,6 +485,7 @@ class LedgerEngine:
         self._also: set[tuple[str, str]] = set()  # (page, query) pairs that were not the first result
         self._late: set[asyncio.Future[Any]] = set()
         self._ids = thin.ShortIds()
+        self._reading: dict[tuple[str, str], asyncio.Future[Any]] = {}
 
     async def _fetch_and_index(
         self,
@@ -496,6 +542,20 @@ class LedgerEngine:
             )
         self.store.for_role(index_role).put(page)
         return page, None
+
+    async def _read_once(self, url: str, role: str, index_role: str, deadline: Deadline, account: AccountCreds | None = None) -> tuple[PageRecord | None, WarningItem | None]:
+        """Two questions that need the same page at the same moment share one reading of it."""
+        key = (url, index_role)
+        job = self._reading.get(key)
+        if job is not None:
+            page, skipped = await asyncio.shield(job)
+            if page is not None or deadline.remaining() < 4:
+                return page, skipped
+            job = self._reading.get(key)  # the other question may simply have had less time left
+        if job is None:
+            job = self._reading[key] = asyncio.ensure_future(self._fetch_and_index(url, role, index_role, deadline, account=account))
+            job.add_done_callback(lambda j: (self._reading.pop(key, None), None if j.cancelled() else j.exception()))
+        return await asyncio.shield(job)
 
     async def find(self, req: FindRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
@@ -593,7 +653,7 @@ class LedgerEngine:
                     # Parsing runs in threads that ignore the deadline, so stop waiting
                     # ourselves and answer with the pages that did finish.
                     jobs = [
-                        asyncio.ensure_future(self._fetch_and_index(cur_url, role, index_role, deadline, account=acct))
+                        asyncio.ensure_future(self._read_once(cur_url, role, index_role, deadline, account=acct))
                         for cur_url, _ in to_fetch
                     ]
                     await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 1.5))
@@ -667,7 +727,8 @@ class LedgerEngine:
                     hops = second_hop_urls(query, list(task_pages.values()))
                     read = [p for p in task_pages.values() if "wikipedia.org/wiki/" in p.url and (normalize_url(p.url) in hop_urls or _title_named(p, query))]
                     asked_people = await self.web_discoverer.people_of(query, [re.sub(r"\s+[-–]\s+Wikipedia.*$", "", p.title) for p in read if p.title], deadline)
-                    for hop in list(dict.fromkeys(asked_people + hops)):
+                    flights = described_flights(query, list(task_pages.values()))
+                    for hop in list(dict.fromkeys(flights + asked_people + hops)):
                         norm_hop = normalize_url(hop)
                         if norm_hop not in seen and self.settings.is_origin_allowed(norm_hop):
                             seen.add(norm_hop)
@@ -682,7 +743,7 @@ class LedgerEngine:
                 more = [u for p in on_topic[:6] for u in sibling_urls(p.url) if normalize_url(u) not in seen] if len(on_topic) < len(task_pages) else []
                 more = [u for u in dict.fromkeys(more) if self.settings.is_origin_allowed(u)][:27]
                 if more:
-                    jobs = [asyncio.ensure_future(self._fetch_and_index(u, role, index_role, deadline, account=acct)) for u in more]
+                    jobs = [asyncio.ensure_future(self._read_once(u, role, index_role, deadline, account=acct)) for u in more]
                     await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 2.5))
                     for job in jobs:
                         if job.done() and job.exception() is None:
@@ -704,7 +765,7 @@ class LedgerEngine:
                 key_pages = [normalize_url(u) for u in [*self.web_discoverer.people(query), *self.web_discoverer.anchors(query)[:2], *seeds[:4]]]
                 again = [missed[u] for u in dict.fromkeys(key_pages) if u in missed][:4]
                 if again:
-                    jobs = [asyncio.ensure_future(self._fetch_and_index(u, role, index_role, deadline, account=acct)) for u in again]
+                    jobs = [asyncio.ensure_future(self._read_once(u, role, index_role, deadline, account=acct)) for u in again]
                     await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 3.0))
                     for u, job in zip(again, jobs):
                         if job.done() and not job.cancelled() and job.exception() is None:
@@ -713,6 +774,15 @@ class LedgerEngine:
                                 failed_urls.discard(normalize_url(u))
                         else:
                             job.cancel()
+
+        if used_web_search:
+            # The facts page did not load, but the prize organisation's own list has the same facts.
+            for u in self.web_discoverer.people(query):
+                if normalize_url(u) not in task_pages and (record := self.web_discoverer.record(u)):
+                    page = await asyncio.to_thread(extract_page, u, u, record, role, self.settings, False)
+                    role_idx.put(page)
+                    task_pages[normalize_url(u)] = page
+                    failed_urls.discard(normalize_url(u))
 
         role_idx.refresh_inbound_counts()
         pages = list(task_pages.values()) if task_pages else []
@@ -727,6 +797,9 @@ class LedgerEngine:
 
         if role != "anonymous" and not used_web_search:
             pages = on_topic_pages(query, pages)
+        if used_web_search and len(pages) > 1:
+            # A page that lists the meanings of a word answers no question.
+            pages = [p for p in pages if not is_disambiguation(p)] or pages
 
         # Analyze freshness across all candidate blocks in this role index
         all_blocks = [b for p in pages for b in p.blocks]
@@ -921,6 +994,18 @@ class LedgerEngine:
                 if normalize_url(u) not in shown and normalize_url(u) not in failed_urls:
                     results.append({"url": u, "title": u, "date": None, "trust": 0.6, "why": "Official source for this question; still loading, inspect it directly."})
 
+        if used_web_search and not self.web_discoverer.keeps_order(query, role):
+            # The person is known but their page did not load in time: /inspect has time of its own for it.
+            have = {same_page_key(r["url"]) for r in results}
+            if plan_query(query).wants_table and not exact and (u := self.web_discoverer.named_page(query)) and normalize_url(u) not in task_pages:
+                results.insert(0, {"url": u, "title": unquote(u.rsplit("/", 1)[-1]).replace("_", " "), "date": None, "trust": results[0]["trust"] if results else 0.6, "why": "The page of the event this question names; still loading, inspect it directly."})
+            waiting = [u for u in self.web_discoverer.people(query)[:2] if same_page_key(u) not in have and normalize_url(u) not in task_pages]
+            if waiting and deadline.remaining() < 6.0:
+                at = 0 if BIO_RE.search(query) else 1
+                results[at:at] = [
+                    {"url": u, "title": unquote(u.rsplit("/", 1)[-1]).replace("_", " "), "date": None, "trust": results[0]["trust"] if results else 0.6, "why": "The page of the person this question describes; still loading, inspect it directly."}
+                    for u in waiting[:1]
+                ]
         if used_web_search:
             self._web_seen |= {normalize_url(r["url"]) for r in results}
         payload = {

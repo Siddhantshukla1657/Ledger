@@ -139,6 +139,18 @@ def _extract_names_and_aliases(text: str, links: list[LinkRef], heading_path: li
     return names[:12], aliases[:8]
 
 
+def _keep_powers(root: lxml_html.HtmlElement) -> None:
+    """Write 10<sup>6</sup> as 10^6: read without the raised figure it becomes 106."""
+    for sup in root.iter("sup"):
+        raised = (sup.text or "").strip()
+        if len(sup) or not re.fullmatch(r"[-+−–]?\s?\d{1,3}", raised):
+            continue
+        prev = sup.getprevious()
+        before = (prev.tail if prev is not None and prev.tail else prev.text_content() if prev is not None else None) or (sup.getparent().text if prev is None and sup.getparent() is not None else "") or ""
+        if re.search(r"(?:^|[^\d.,$€£])10\s*$", before):
+            sup.text = "^" + raised.replace("−", "-").replace("–", "-").replace(" ", "")
+
+
 def _is_official_page(url: str, tree: lxml_html.HtmlElement, title: str) -> bool:
     meta_auth = " ".join(tree.xpath("//meta[@name='ledger-authority']/@content")).lower().strip()
     if meta_auth in ("official", "primary", "authoritative"):
@@ -557,6 +569,32 @@ def extract_page(
                 seen_outbound.add(lk.url)
                 all_outbound.append(lk)
 
+    # An option or setting is described under its name: "--update-refs", "cpu.weight".
+    named_terms = not re.match(r"\s*(?:RFC|PEP)\s*\d", title or "")
+
+    def walk_terms(dl: lxml_html.HtmlElement) -> None:
+        terms: list[str] = []
+        fresh = True
+        for el in dl.xpath("./dt|./dd|./div/dt|./div/dd"):
+            if el.tag.lower() == "dt":
+                terms = [] if fresh else terms
+                fresh = False
+                terms.append(normalize_text(el.text_content()))
+                add_block("paragraph", el.text_content(), el)
+                continue
+            fresh = True
+            name = ", ".join(t for t in terms if t)
+            named = 0 < len(name) <= 90
+            if named:
+                heading_stack.append((7, name))
+            parts = [c for c in el.iterdescendants() if isinstance(c.tag, str) and c.tag.lower() in ("p", "li", "pre", "dd", "table")]
+            if len(parts) > 1 and len(el.text_content()) > 600 or el.xpath(".//dl|.//table"):
+                walk(el)
+            else:
+                add_block("paragraph", el.text_content(), el)
+            if named and heading_stack and heading_stack[-1] == (7, name):
+                heading_stack.pop()
+
     def walk(node: lxml_html.HtmlElement) -> None:
         nonlocal ugc_depth
         entered = _ugc_el(node) and node is not root
@@ -601,13 +639,16 @@ def extract_page(
                     heading_stack[:] = [(l, h) for l, h in heading_stack if l < level]
                     heading_stack.append((level, htext))
                     add_block("heading", htext, child)
+            elif tag == "dl" and named_terms:
+                flush_direct()
+                walk_terms(child)
             elif tag in ("p", "dd", "dt", "figcaption"):
                 flush_direct()
                 add_block("paragraph", child.text_content(), child)
             elif tag == "blockquote":
                 flush_direct()
                 has_block_child = any(
-                    isinstance(c.tag, str) and c.tag.lower() in (_HEADING_TAGS | {"p", "li", "table", "pre", "blockquote"})
+                    isinstance(c.tag, str) and c.tag.lower() in (_HEADING_TAGS | {"p", "li", "table", "pre", "blockquote", "dl", "ul", "ol", "div"})
                     for c in child
                 )
                 if has_block_child:
@@ -695,6 +736,7 @@ def extract_page(
                 direct_chunks.append(child.tail)
         flush_direct()
 
+    _keep_powers(root)
     walk(root)
 
     # Fallback if page has bare text inside body with no block tags

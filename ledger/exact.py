@@ -68,6 +68,10 @@ def _window(label: list[str], q: list[str]) -> tuple[int, int] | None:
     n = len(label)
     if not n or n > len(q):
         return None
+    # As written first: in "total current liabilities total liabilities" the words "liabilities total" are no label.
+    for i in range(len(q) - n + 1):
+        if q[i : i + n] == label:
+            return i, i + n
     want = Counter(label)
     for i in range(len(q) - n + 1):
         if Counter(q[i : i + n]) == want:
@@ -151,6 +155,8 @@ def identifier_rows(page: PageRecord, query: str) -> ExactRows | None:
 
 def covers_year(page: PageRecord, rows: ExactRows, query: str) -> bool:
     """False for "all-time medal table" when the question is about 2004: right row, wrong table."""
+    if not any(re.search(r"\d", c) for b in rows.blocks for i, c in enumerate(b.cells) if not rows.cols or i in rows.cols):
+        return False  # "Morocco | Morocco": a menu row, not an answer
     plan = plan_query(query)
     years = set(_YEAR_RE.findall(plan.core))
     if plan.statement or not years:
@@ -424,6 +430,9 @@ def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tup
             body = body[start + 1 :]
         end = next((i for i, b in enumerate(body) if re.match(r"\W*footnotes?\W*$", b.text, re.I)), len(body))
         body = body[:end] if end > 5 else body
+        # A page can carry every opinion under one heading: stop where another justice starts to write.
+        other = next((i for i, b in enumerate(body) if i > 2 and _SEPARATE_RE.match(b.text)), len(body))
+        body = body[:other]
     for b in body:
         part = (b.heading_path[0] if b.heading_path else "").lower()
         if b.block_type == "heading" or "dissent" in part or "concur" in part or "head matter" in part:
@@ -456,6 +465,8 @@ def deciding_sentences(page: PageRecord, query: str, limit: int = 6) -> list[tup
     return [*extra, *(p for p in picks if p not in extra)] if strong else [*picks, *extra]
 
 
+_SEPARATE_RE = re.compile(
+    r"\W*(?:(?:Mr\.|Mrs\.|Ms\.)\s+)?(?:The\s+)?(?:Chief\s+)?Justice\s+[A-Z][\w'’.]+(?:\s*,[^.;:]{0,160})?,?\s+(?:concurr|dissent)|\W*[A-Z][A-Z'’]+,\s*(?:C\.\s*)?J\.,[^.;:]{0,120}(?:concurr|dissent)|\W*(?:concurrence|dissent)(?:ing\s+opinion)?\W*$", re.I)
 _DELIVERED_RE = re.compile(r"\bdelivered\s+the\s+(?:unanimous\s+)?opinion\s+of\s+the\s+Court\b", re.I)
 _HOLD_RE = re.compile(r"\b(?:we|the\s+court)\s+(?:\w+,?\s+){0,2}(?:hold|holds|conclude|concludes)\b", re.I)
 

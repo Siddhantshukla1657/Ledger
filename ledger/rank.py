@@ -49,7 +49,7 @@ _HOLDING_RE = re.compile(r"\b(?:we\s+hold\b|holding\s*:|held\s*:|court\s+held\b|
 _AMENDMENT_RE = re.compile(r"\b(?:amended|amendment|revised|updated\s+effective|effective\s+immediately|suspended|suspension|reinstated|final\s+rule|addendum|corrigendum|errata)\b", re.I)
 _LISTICLE_RE = re.compile(r"\b(?:top\s+\d+|best\s+\d+|\d+\s+best|comparison\s+of|roundup|awesome\s+list|ultimate\s+guide|you\s+won'?t\s+believe|click\s+here)\b", re.I)
 _SPAM_RE = re.compile(
-    r"\b(?:sponsored\s+post|affiliate\s+link|paid\s+promotion|buy\s+now|limited\s+time\s+offer|act\s+now|100%\s+guaranteed|miracle\s+cure|promo\s+code|coupon\s+code|cheap\s+deals?|click\s+below|sign\s+up\s+now\s+for\s+free|miracle|guaranteed\s+results|seo\s+optimized|keyword\s+stuffing|secret\s+trick)\b",
+    r"\b(?:sponsored\s+post|affiliate\s+link|paid\s+promotion|buy\s+now|limited\s+time\s+offer|act\s+now|100%\s+guaranteed|miracle\s+cure|promo\s+code|coupon\s+code|cheap\s+deals?|click\s+below|sign\s+up\s+now\s+for\s+free|miracle|guaranteed\s+results|(?:switch|move)\s+to\s+our\s+partner|exclusive\s+discount|partner\s+(?:offer|link)|seo\s+optimized|keyword\s+stuffing|secret\s+trick)\b",
     re.I,
 )
 _FAKE_NOTICE_RE = re.compile(r"\b(?:recall\s+notice|urgent\s+recall|official\s+notice|do\s+not\s+use|return\s+immediately)\b", re.I)
@@ -382,7 +382,7 @@ def _page_test_evidence(page: PageRecord, query: str = "", options: set[str] | N
 
 # "This guidance page is not updated after each change. The register is." - believe it.
 _SELF_STALE_RE = re.compile(
-    r"\b(?:this|the)\s+(?:\w+\s+){0,2}(?:page|guide|guidance|summary|article|note)\s+(?:is|was|has|may|might)\s+(?:not|no\s+longer|be\s+out|out\s+of)\b[^.]{0,60}\b(?:updated|current|maintained|date|revised)\b", re.I)
+    r"\bdescribes?\s+the\s+(?:\w+\s+){1,3},?\s+which\s+has\s+(?:ended|closed)\b|\b(?:this|the)\s+(?:\w+\s+){0,2}(?:page|guide|guidance|summary|article|note)\s+(?:is|was|has|may|might)\s+(?:not|no\s+longer|be\s+out|out\s+of)\b[^.]{0,60}\b(?:updated|current|maintained|date|revised)\b", re.I)
 
 
 def _is_hub(page: PageRecord) -> bool:
@@ -402,6 +402,54 @@ def _topic(query: str) -> list[str]:
     return [t for t in tokenize(plan_query(query).core) if t not in _TOPIC_NOISE]
 
 
+# What a reader in each standard role would type into a site's own search box.
+_ROLE_ASKS: dict[str, tuple[str, ...]] = {
+    "sales": ("pricing plans per seat", "enterprise discount contract", "customers sales"),
+    "finance": ("billing invoice cost", "pricing plans per month", "budget fees"),
+    "engineering": ("api limits rate requests", "technical documentation performance", "engineering"),
+    "developer": ("migrate breaking change api", "docs sdk webhook", "developer"),
+    "security": ("security incident audit", "encryption access compliance", "security"),
+    "legal": ("terms agreement liability", "data processing retention law", "legal"),
+    "support": ("support teams guide help", "customers troubleshooting reply", "support"),
+    "marketing": ("campaign brand launch", "customers growth", "marketing"),
+    "hr": ("employee benefits policy", "hiring onboarding", "staff"),
+    "operations": ("status uptime maintenance", "runbook incident recovery", "operations"),
+    "procurement": ("contract renewal terms", "vendor pricing compliance", "procurement"),
+    "product": ("roadmap features changelog", "release beta feedback", "product"),
+    "executive": ("summary strategy revenue", "cost risk impact", "executive"),
+    "beginner": ("getting started guide", "tutorial basics", "introduction"),
+    "admin": ("admin settings permissions", "sso roles access", "administrator"),
+    "health": ("safety inspection permit", "health risk", "health"),
+    "researcher": ("study data methodology", "measured results", "research"),
+    "buyer": ("price warranty delivery", "compare specifications", "buy"),
+    "student": ("course tutorial free", "learn basics", "student"),
+    "parent": ("children family safety", "school age cost", "parents"),
+    "traveler": ("schedule fare route", "baggage border hours", "travel"),
+}
+# Trailing words that say what is wanted of a named thing, not what it is called.
+_ABOUT_WORDS = {"upgrade", "update", "launch", "release", "rollout", "review", "overview", "change", "changes", "news", "migration", "details", "information", "guide", "policy", "plan", "plans"}
+
+
+def _named_topic(topic: list[str]) -> list[str]:
+    """"Atlas 5 upgrade" is about "Atlas 5"; its own pages seldom use the three words together."""
+    name = list(topic)
+    while len(name) > 1 and name[-1] in _ABOUT_WORDS:
+        name.pop()
+    return name
+
+
+def _versioned_name(query: str) -> str:
+    """"atlas 5" for "Atlas 5 upgrade": the version number is part of the name. Empty when there is none."""
+    words = [w for w in re.findall(r"[a-z0-9]+(?:\.[0-9]+)*", plan_query(query).core.lower()) if w not in _TOPIC_NOISE]
+    name = _named_topic(words)
+    return " ".join(name) if 2 <= len(name) <= 4 and not name[0][0].isdigit() and any(w[0].isdigit() for w in name) else ""
+
+
+def _uses_name(page: PageRecord, name: str) -> bool:
+    text = " ".join([page.title or "", *(b.text for b in page.blocks[:200])]).lower()
+    return bool(re.search(rf"\b{re.escape(name)}\b", text))
+
+
 def role_searches(query: str, role: str | None) -> list[str]:
     """Extra site searches: the topic with the reader's role, and with the words such a reader uses.
 
@@ -409,8 +457,16 @@ def role_searches(query: str, role: str | None) -> list[str]:
     shows the page written for this reader.
     """
     topic = _topic(query)
-    if not role or role == "anonymous" or not 1 <= len(topic) <= 6 or role.lower().strip() in _ROLE_KEYWORDS:
+    if not role or role == "anonymous" or not 1 <= len(topic) <= 6:
         return []
+    known = next((w for w in [role.lower().strip(), *tokenize(role)] if w in _ROLE_ASKS), "")
+    if known:
+        # Pages for a role seldom name it: the finance page says "invoice", the legal one "terms".
+        named = _named_topic(topic)
+        # Few words of the name, so that a box ranking by words does not just list what repeats it.
+        short = named[0] if len(named) > 1 and len(named[0]) >= 4 and not any(ch.isdigit() for ch in "".join(named)) else " ".join(named)
+        short = _versioned_name(query) or short
+        return list(dict.fromkeys(f"{short} {asked}" for asked in _ROLE_ASKS[known]))
     own = [w for w in tokenize(role) if w not in _ROLE_FILLER and w not in topic]
     name = " ".join(topic)
     out = [f"{name} {' '.join(own)}"] if own else []
@@ -435,15 +491,71 @@ def on_topic_pages(query: str, pages: list[PageRecord]) -> list[PageRecord]:
 
     One matching word is not the topic: "Mobile, Alabama" or "kitchen scale".
     """
-    topic = [stem(t) for t in _topic(query)]
-    if not 2 <= len(topic) <= 4:
+    if versioned := _versioned_name(query):
+        return [p for p in pages if _uses_name(p, versioned)] or pages
+    words = _topic(query)
+    if not 2 <= len(words) <= 4:
         return pages
+    name = _named_topic(words)
+    topic = [stem(t) for t in (name if len(name) >= 2 else words)]
     keep = []
     for p in pages:
         toks = [stem(t) for t in tokenize(" ".join([p.title or "", *(b.text for b in p.blocks[:400])]))]
         if any(toks[i : i + len(topic)] == topic for i in range(len(toks) - len(topic) + 1)):
             keep.append(p)
+        elif is_subject_site(p.url, query) and not any(ch.isdigit() for ch in "".join(name)):
+            keep.append(p)  # a company's own page on its terms or limits need not repeat its full name
     return keep or pages
+
+
+def _names_topic(page: PageRecord, query: str) -> bool:
+    if versioned := _versioned_name(query):
+        return _uses_name(page, versioned)
+    topic = [stem(t) for t in _named_topic(_topic(query))]
+    toks = [stem(t) for t in tokenize(" ".join([page.title or "", *(b.text for b in page.blocks[:200])]))]
+    return any(toks[i : i + len(topic)] == topic for i in range(len(toks) - len(topic) + 1))
+
+
+def is_subject_site(url: str, query: str) -> bool:
+    """True when the site is named for what the question is about: docs-atlas.example for "Atlas Relay"."""
+    topic = _named_topic(_topic(query))
+    host = re.split(r"[.-]", (urlparse(url).hostname or "").lower())
+    return bool(topic) and len(topic[0]) >= 4 and topic[0] in host
+
+
+def copied_pages(pages: list[PageRecord]) -> dict[str, int]:
+    """Pages of three or more different sites that say the same thing in the same words, by how many say it.
+
+    Five sites repeating one text are one voice, and usually not the one that checked.
+    """
+    marks: dict[str, tuple[str, set[tuple[str, ...]]]] = {}
+    for p in pages:
+        toks = tokenize(" ".join(b.text for b in p.blocks[:120] if b.block_type != "heading"))[:1500]
+        grams = {tuple(toks[i : i + 4]) for i in range(len(toks) - 3)}
+        if len(grams) >= 12:
+            marks[p.url] = ((urlparse(p.url).hostname or ""), grams)
+    out: dict[str, int] = {}
+    for url, (host, grams) in marks.items():
+        same = {h for h, g in marks.values() if h != host and len(grams & g) >= 0.55 * min(len(grams), len(g)) and max(len(grams), len(g)) <= 3 * min(len(grams), len(g))}
+        if len(same) >= 2:
+            out[url] = len(same) + 1
+    return out
+
+
+_MODEL_RE = re.compile(r"\b(?=[A-Za-z-]*\d)(?=\d*[A-Za-z])[A-Za-z]{1,6}-?\d{1,5}[A-Za-z]?\b")
+
+
+def other_model(page: PageRecord, query: str) -> bool:
+    """The page is about the UF-500S where the question names the UF-500."""
+    asked = {m.lower() for m in _MODEL_RE.findall(query)}
+    if not asked or not page.title:
+        return False
+    shown = {m.lower() for m in _MODEL_RE.findall(page.title)}
+    return bool(shown) and not shown & asked and any(s.startswith(a) or a.startswith(s) for a in asked for s in shown)
+
+
+_LAW_QUERY_RE = re.compile(r"\b(?:section|schedule|article|clause|regulation|order)\s+\d+|\b[A-Z]\w+\s+(?:Act|Regulations?|Ordinance|Bylaws?)\b")
+_LAW_HOST_RE = re.compile(r"(?:^|[.-])(?:legislation|laws?|statutes?|gazette|parliament|gov|legislature|regulations?|register)(?:[.-]|$)", re.I)
 
 
 def _role_terms(role: str, topic: str = "") -> dict[str, float]:
@@ -549,6 +661,10 @@ def score_blocks(
     historical = bool(re.search(r"\b(?:1[6-9]|20)\d{2}\b", query)) and not _RECENCY_RE.search(query)
     if not q_tokens or not pages:
         return []
+    copies = copied_pages(pages)
+    own_site = bool(affinity) and any(is_subject_site(p.url, query) for p in pages)
+    role_terms = set(_role_terms(role or "", plan.core)) if own_site else set()
+    about_law = bool(_LAW_QUERY_RE.search(query)) and any(_LAW_HOST_RE.search(urlparse(p.url).hostname or "") for p in pages)
     options: set[str] = set()
     topical: dict[str, float] = {}
     if plan.wants_test and len(pages) > 1:
@@ -623,6 +739,8 @@ def score_blocks(
             pair_idf = math.log((n_docs - n_pair + 0.5) / (n_pair + 0.5) + 1.0)
             bm25 += 1.5 * pair_idf
 
+        if bm25 <= 0.0 and own_site and block.block_type != "heading" and is_subject_site(page.url, query) and role_terms & set(tf):
+            bm25 = 0.2  # the company's terms or limits, written without its name
         if bm25 <= 0.0:
             continue
 
@@ -636,6 +754,17 @@ def score_blocks(
                 pm *= _page_test_evidence(page, plan.core, options) * topical.get(page.url, 1.0)
             if _SELF_STALE_RE.search(" ".join(b.text for b in page.blocks[:60])):
                 pm *= 0.3
+            if page.url in copies:
+                pm *= 0.35
+            if own_site and not is_subject_site(page.url, query):
+                pm *= 0.35  # what others write about a product comes after what its maker states
+            if own_site and not _names_topic(page, query):
+                # "Version 5 and your bill" before the general price list.
+                pm *= 0.2 if re.search(r"\d", " ".join(_named_topic(_topic(query)))) else 0.6
+            if about_law and _LAW_HOST_RE.search(urlparse(page.url).hostname or ""):
+                pm *= 3.0  # the law's own text before what is said about it
+            if other_model(page, query):
+                pm *= 0.35
             if plan.statement:
                 name = f"{page.title} {' '.join(page.blocks[0].table_headers) if page.blocks else ''}".lower()
                 if any(w in name for w in ("balance sheet", "financial position", "financial condition")) and (

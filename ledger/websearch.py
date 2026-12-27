@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import date, timedelta
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
@@ -20,6 +21,9 @@ from .providers import (
     NobelPrizes,
     PEP_QUERY_RE,
     PepIndex,
+    ecma_chapter,
+    flight_lists,
+    manual_pages,
     postgres_manual,
     product_docs,
     related_people,
@@ -41,8 +45,10 @@ _SEC_QUERY_RE = re.compile(
 _RELEASE_QUERY_RE = re.compile(
     r"\b(?:releases?|released|versions?|LTS|end[- ]of[- ]life|EOL|changelog|feature\s+series|minor\s+series)\b", re.I
 )
+# "language version" in a question on the specification asks for a rule, not for a release.
+_SPEC_WORDING_RE = re.compile(r"^(?!.*\breleas).*\b(?:specification|language\s+spec|language\s+reference|semantics|clause)\b", re.I)
 _ACL_QUERY_RE = re.compile(
-    r"\bACL\b.*\b(?:proceedings|front\s+matter|accepted|main\s+conference|edition)\b",
+    r"\b(?:ACL|EACL|NAACL|AACL|EMNLP)\b.*\b(?:proceedings|front\s+matter|accepted|acceptance|main\s+conference|edition)\b",
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"\b(20\d{2}|19\d{2})\b")
@@ -173,6 +179,11 @@ def interleave(lists: list[list[str]]) -> list[str]:
 
 _SENTENCE_STARTERS = {"Total", "Release", "Net", "Initial", "First", "Silver", "Bronze", "Gold", "Two", "Number", "Population"}
 
+# Bodies that publish the answer, named beside the thing asked about.
+_SOURCE_NAMES = {"NASA", "IANA", "NIST", "SEC", "W3C", "TC39", "IEEE", "ISO", "UNESCO", "WHO", "ESPN", "FIFA", "IOC", "IETF", "ECMA", "Wikipedia", "COPY", "ADD", "URI", "TYPES"}
+_PROGRAMME_NAMES = {"Apollo", "Gemini", "Mercury", "Agena", "Ride"}
+_COMMON_NOUNS = {"name", "names", "orbit", "astronaut", "woman", "women", "man", "official", "launch", "date", "time", "zone", "types", "values", "references", "prefixes", "function", "functions", "biography", "history", "edition", "version", "year", "record", "records", "reference"}
+
 _REPORTER_SLUGS = {
     "f3d": "f3d",
     "f2d": "f2d",
@@ -180,6 +191,13 @@ _REPORTER_SLUGS = {
     "f": "f",
     "us": "us",
     "sct": "sct",
+}
+
+
+# Names companies filed under before a change. Each is checked against the register's own list of former names.
+_RENAMED = {
+    "Square": 1512673, "Facebook": 1326801, "Google": 1288776, "Twitter": 1418091, "Priceline": 1075531, "Weight Watchers": 105319,
+    "Time Warner": 1105705, "United Technologies": 101829, "Raytheon Technologies": 101829, "Yahoo": 1011006,
 }
 
 
@@ -195,6 +213,7 @@ class WebDiscoverer:
         self._anchors: dict[str, list[str]] = {}
         self._people: dict[str, list[str]] = {}
         self._subjects: dict[str, str] = {}
+        self._relations: dict[tuple[str, tuple[str, ...]], asyncio.Future[list[str]]] = {}  # lookups that outlive the step that asked
         self._nobel = NobelPrizes(fetcher)
         self._iana = IanaRegistries(fetcher)
         self._peps = PepIndex(fetcher)
@@ -216,6 +235,8 @@ class WebDiscoverer:
             docs = [f"https://www.rfc-editor.org/rfc/rfc{n}.html"] if spec.group(1) == "RFC" else [f"https://peps.python.org/pep-{n:04d}/"]
             if not await self._existing(docs, deadline):
                 docs = []
+        if not docs and not role and (manual := manual_pages(q_clean)):
+            docs = await self._existing(manual, deadline)
         about_pep = bool(PEP_QUERY_RE.search(q_clean)) and not docs
         if about_pep:
             docs = await self._peps.find(q_clean, deadline)
@@ -241,7 +262,10 @@ class WebDiscoverer:
         elif re.search(r"\bpostgres(?:ql)?\b", q_clean, re.I) and not _RELEASE_QUERY_RE.search(q_clean):
             primary.append(postgres_manual(self.fetcher, q_clean, deadline))
             ordered = True
-        elif _RELEASE_QUERY_RE.search(q_clean) and not about_pep:
+        elif re.search(r"\b(?:ECMAScript|ECMA-?262|TC39)\b", q_clean, re.I) and not re.search(r"\breleas", q_clean, re.I):
+            primary.append(ecma_chapter(self.fetcher, q_clean, deadline))
+            ordered = True
+        elif _RELEASE_QUERY_RE.search(q_clean) and not about_pep and not _SPEC_WORDING_RE.search(q_clean):
             primary.append(self._discover_releases(q_clean, deadline))
             ordered = True
         budget = min(9.0, deadline.remaining() * 0.55)
@@ -255,8 +279,8 @@ class WebDiscoverer:
                 return urls
             budget = min(budget, max(1.5, deadline.remaining() * 0.4))
         # 2. A repository miss must not end the search with zero results.
-        merged = interleave(await self._gather(self._general(q_clean, deadline, role), budget))
-        named = list(dict.fromkeys(self.people(q_clean) + self.anchors(q_clean)))
+        merged = interleave(await self._gather(self._general(q_clean, deadline, role), budget, deadline.remaining() - 6.0))
+        named = list(dict.fromkeys(self.people(q_clean) + ([self.subject(q_clean)] if self.subject(q_clean) else []) + self.anchors(q_clean)))
         urls = named + [u for u in merged if u not in named]
         # Mirrors and drafts of a proposal: cite the published one.
         urls = list(dict.fromkeys(f"https://peps.python.org/{m.group(1)}/" if (m := re.search(r"/(pep-\d{4})(?:/|\.html|\.rst|$)", u)) else u for u in urls))
@@ -275,6 +299,8 @@ class WebDiscoverer:
             self._discover_nobel(query, deadline),
             self._discover_wikipedia(query, deadline),
         ]
+        if lists := flight_lists(query):
+            jobs.insert(0, self._given(lists))
         asked_as = role_search(query, role)
         if asked_as and "cloudflare" not in query.lower():
             # The same topic as this role would put it: prices, limits or safeguards.
@@ -290,6 +316,10 @@ class WebDiscoverer:
     async def _existing(self, urls: list[str], deadline: Deadline) -> list[str]:
         found = await asyncio.gather(*(self.fetcher.get(u, deadline=deadline, allow_js=False) for u in urls))
         return [u for u, r in zip(urls, found) if r.status_code == 200]
+
+    @staticmethod
+    async def _given(urls: list[str]) -> list[str]:
+        return urls
 
     async def warm(self, cache_dir: Any = None) -> None:
         """Load reference lists in the background as the engine starts."""
@@ -309,25 +339,58 @@ class WebDiscoverer:
         """Pages of the person or body the question describes without naming."""
         return self._people.get(self._key(query), [])
 
+    def record(self, url: str) -> str:
+        """What the Nobel Prize data service says of this laureate, for when the facts page does not load."""
+        return self._nobel.records.get(url, "")
+
+    def named_page(self, query: str) -> str:
+        """The article of the event a table question names ("2022 FIFA World Cup"), read or not."""
+        m = re.search(r"\b(?:1[89]|20)\d{2}(?:\s+[A-Z][\w'’-]+){2,4}", plan_query(query).core)
+        if not m or not re.search(r"\b(?:Cup|Olympics|Games|Championships?)\b", m.group(0)):
+            return ""
+        titles = year_titles(plan_query(query).core)
+        return next((u for u in self.anchors(query) if m.group(0)[:4] in unquote(u)), "") or wiki_url(titles[0] if titles and "Olympics" in m.group(0) else m.group(0))
+
     def subject(self, query: str) -> str:
         """The page of "the longest river within X", when an article says those very words of itself."""
         return self._subjects.get(self._key(query), "")
 
-    async def people_of(self, query: str, titles: list[str], deadline: Deadline) -> list[str]:
+    async def people_of(self, query: str, titles: list[str], deadline: Deadline, patience: float = 60.0) -> list[str]:
         """Who the articles just read are named for, or designed by."""
         if not RELATION_RE.search(query):
             return []
-        urls = await related_people(self.fetcher, titles, query, deadline)
+        asked = self._key(query)
+        running = {k: j for k, j in self._relations.items() if k[0] == asked}
+        if not any(set(titles[:4]) <= set(k[1]) for k in running):
+            job = asyncio.ensure_future(related_people(self.fetcher, titles, query, deadline))
+            job.add_done_callback(lambda j: None if j.cancelled() else j.exception())
+            key = (asked, tuple(titles[:4]))
+            running[key] = self._relations[key] = job
+        # On a slow connection go on without the answer: the lookup keeps running and the next step picks it up.
+        await asyncio.wait(running.values(), timeout=max(0.0, min(patience, deadline.remaining() - 1.0)))
+        urls: list[str] = []
+        for key, job in running.items():
+            if job.done():
+                self._relations.pop(key, None)
+                if not job.cancelled() and job.exception() is None:
+                    urls += [u for u in job.result() if u not in urls]
         self._add_people(query, urls, front=False)
         return urls
 
     @staticmethod
-    async def _gather(coros: list[Any], timeout_s: float) -> list[list[str]]:
-        """Run providers together; keep whatever finished when the budget ends."""
+    async def _gather(coros: list[Any], timeout_s: float, at_most_s: float = 0.0) -> list[list[str]]:
+        """Run providers together; keep whatever finished when the budget ends.
+
+        With `at_most_s`, an empty-handed search waits on for the first provider that finds something.
+        """
         tasks = [asyncio.ensure_future(c) for c in coros]
         if not tasks:
             return []
+        until = time.monotonic() + at_most_s
         done, pending = await asyncio.wait(tasks, timeout=max(0.5, timeout_s))
+        while pending and time.monotonic() < until and not any(t.exception() is None and t.result() for t in done if not t.cancelled()):
+            more, pending = await asyncio.wait(pending, timeout=until - time.monotonic(), return_when=asyncio.FIRST_COMPLETED)
+            done |= more
         for t in pending:
             t.cancel()
         out: list[list[str]] = []
@@ -510,6 +573,18 @@ class WebDiscoverer:
                 out.append(cik)
         return out[:3]
 
+    async def _former_name(self, query: str, deadline: Deadline) -> list[str]:
+        """A company asked for by the name it had when it filed ("Square, Inc." is Block today)."""
+        text = " " + " ".join(re.findall(r"[A-Za-z0-9&]+", query)) + " "
+        for old, cik in _RENAMED.items():
+            if f" {old} " not in text:
+                continue
+            data = await self._json(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", deadline)
+            names = [str((data or {}).get("name") or ""), *(str(f.get("name") or "") for f in (data or {}).get("formerNames") or [])]
+            if any(n.lower().replace(",", "").replace(".", "").startswith(old.lower()) for n in names):
+                return [f"{cik:010d}"]  # the register itself confirms the old name
+        return []
+
     async def _json(self, url: str, deadline: Deadline) -> Any:
         res = await self.fetcher.get(url, deadline=deadline, allow_js=False)
         if res.status_code != 200 and res.status_code not in (400, 401, 403, 404) and "wikipedia.org/w/api.php" in url and deadline.remaining() > 8:
@@ -606,7 +681,7 @@ class WebDiscoverer:
             w for w in raw_words
             if len(w) >= 3 and w.lower() not in _STOP_SEC and not w.isdigit()
         ]
-        ciks = await self._lookup_ciks(query, deadline)
+        ciks = await self._former_name(query, deadline) or await self._lookup_ciks(query, deadline)
         if ciks:
             filings = await self._list_10k(ciks[0], int(target_year or 0), deadline)
             asked = set(extract_all_dates(query))
@@ -673,6 +748,8 @@ class WebDiscoverer:
                     sc += 6
             if doc_low.endswith((".htm", ".html")):
                 sc += 2
+            if not ciks and comp_low and not any(cw in disp for cw in comp_low):
+                continue  # another company's filing answers nothing
             scored_hits.append((sc, url))
 
         scored_hits.sort(key=lambda x: x[0], reverse=True)
@@ -687,6 +764,10 @@ class WebDiscoverer:
     async def _discover_acl(self, query: str, deadline: Deadline) -> list[str]:
         if deadline.remaining() < 1.5:
             return []
+        # The sister conferences print the same front matter: 2025.emnlp-main.0.pdf, 2024.eacl-long.0.pdf.
+        venue = re.search(r"\b(EACL|NAACL|AACL|EMNLP|ACL)\b", query, re.I).group(1).lower()  # type: ignore[union-attr]
+        if venue != "acl":
+            return await self._sister_conference(venue, query, deadline)
         venue_url = "https://aclanthology.org/venues/acl/"
         res = await self.fetcher.get(venue_url, deadline=deadline, allow_js=False)
         years: list[str] = []
@@ -705,6 +786,23 @@ class WebDiscoverer:
             years = [str(yr), str(yr - 1)]
         years.sort(reverse=True)
         return [f"https://aclanthology.org/{yr}.acl-long.0.pdf" for yr in years[:2]]
+
+    async def _sister_conference(self, venue: str, query: str, deadline: Deadline) -> list[str]:
+        res = await self.fetcher.get(f"https://aclanthology.org/venues/{venue}/", deadline=deadline, allow_js=False)
+        found: dict[str, str] = {}
+        for year, name, part in re.findall(rf"/volumes/(\d{{4}})\.([a-z-]*{venue}[a-z]*)-(main|long)\b", res.body or ""):
+            if name == venue or name.startswith(venue + "-") or name.endswith("-" + venue):
+                found.setdefault(year, f"https://aclanthology.org/{year}.{name}-{part}.0.pdf")
+        if not found:
+            this = date.today().year
+            part = "main" if venue in ("emnlp", "aacl") else "long"
+            tries = [f"https://aclanthology.org/{y}.{venue}-{part}.0.pdf" for y in range(this, this - 5, -1)]
+            found = {u[26:30]: u for u in await self._existing(tries, deadline)}
+        named = [y for y in _YEAR_RE.findall(query) if y in found]
+        years = named or sorted(found, reverse=True)[:2]
+        if not named and len(years) > 1 and re.search(r"\bbefore\s+the\s+(?:most\s+recent|latest|newest)|\bprevious|\bprior\b|\bpreceding|\bsecond[- ](?:most|latest|newest)", query, re.I):
+            years = years[::-1]  # the question is about the earlier one
+        return [found[y] for y in years]
 
     async def _discover_wikipedia(self, query: str, deadline: Deadline) -> list[str]:
         if deadline.remaining() < 1.2:
@@ -727,11 +825,17 @@ class WebDiscoverer:
         place, best, noun = (rev.group(1), rev.group(2), rev.group(3)) if rev else ("", "", "")
         if sup and (sm := re.match(r"(\w+)\s+([a-z]+)\b.*?\b(?:in|within|of|on)\s+(?:the\s+)?([A-Z].*)$", sup.group(1))):
             best, noun, place = sm.group(1), sm.group(2), sm.group(3)
-        exact_named: list[str] = []
-        if place:
+
+        async def said_of_itself() -> list[str]:
+            if not place:
+                return []
             # "The longest river within X" is said on the page of that river.
             hits = await asyncio.gather(*(self._wiki_search(f'"{best} {noun} {p} {place}"', deadline) for p in ("within", "in")))
-            exact_named = [u for u in interleave(list(hits)) if noun in unquote(u).lower().replace("_", " ")][:1]
+            urls = [u for u in interleave(list(hits)) if noun in unquote(u).lower().replace("_", " ")][:1]
+            if urls:
+                self._subjects[self._key(query)] = urls[0]
+            return urls
+
         clauses = [
             [w for w in content_words(c) if w.lower() not in _FILLER_WORDS]
             for c in re.split(r"[?.;,]\s|\b(?:when|whom|who|which|what|how|was|were|is|are|did|does|and)\b", core, flags=re.I)
@@ -741,18 +845,18 @@ class WebDiscoverer:
         if len(words) > 4:
             searches.append(" OR ".join(words[:8]))
         searches = list(dict.fromkeys(searches))[:6]
-        named, *results = await asyncio.gather(
+        exact_named, named, *results = await asyncio.gather(
+            said_of_itself(),
             self._wiki_titles(core, deadline),
             *(self._wiki_search(q, deadline) for q in searches),
             return_exceptions=True,
         )
+        exact_named = exact_named if isinstance(exact_named, list) else []
         named = named if isinstance(named, list) else []
         named = exact_named + [u for u in named if u not in exact_named]
-        if exact_named:
-            self._subjects[self._key(query)] = exact_named[0]
         self._anchors[" ".join(query.split()).lower()] = named
         if named and RELATION_RE.search(query):
-            await self.people_of(query, [unquote(u.rsplit("/wiki/", 1)[-1]).replace("_", " ") for u in named], deadline)
+            await self.people_of(query, [unquote(u.rsplit("/wiki/", 1)[-1]).replace("_", " ") for u in named], deadline, patience=max(0.0, deadline.remaining() - deadline.timeout_s * 0.62))
         found = interleave([r for r in results if isinstance(r, list)])
         return (named + [u for u in found if u not in named])[:9]
 
@@ -772,6 +876,7 @@ class WebDiscoverer:
         case = case_name(core)
         if case:
             names.append(case)
+        flight = bool(flight_lists(core))
         text = re.sub(r"['’]s\b", " ,", core)
         for chunk in re.split(r"[,;:?!()\"“”]|\.\s", text):
             toks = [t for t in chunk.split() if t.lower() not in {"overall", "final", "full", "official", "original"}]
@@ -785,6 +890,10 @@ class WebDiscoverer:
                         continue
                     if gram[0].lower() in _FILLER_WORDS:
                         continue
+                    if n == 1 and len(set(core.split())) >= 5 and (gram[0] in _SOURCE_NAMES or (flight and gram[0] in _PROGRAMME_NAMES)):
+                        continue  # "NASA first crewed ...": who runs it, not what is asked about
+                    if n == 2 and len(set(core.split())) >= 6 and gram[1].islower() and gram[1] in _COMMON_NOUNS or (n == 2 and gram[0].islower() and not gram[1][:1].isdigit()):
+                        continue  # "English name", "first American": words that stand together by chance
                     names.append(" ".join(gram).strip(".'’"))
         names = [*year_titles(core), *sorted(dict.fromkeys(names), key=lambda x: -len(x.split()))]
         names = list(dict.fromkeys(names))[:50]
@@ -792,6 +901,14 @@ class WebDiscoverer:
             return []
         params = urlencode({"action": "query", "titles": "|".join(names), "redirects": 1, "format": "json", "formatversion": 2})
         data = await self._json(f"https://en.wikipedia.org/w/api.php?{params}", deadline)
+        if data is None:
+            # The lookup service refuses at times. Articles are named plainly, so try the names themselves.
+            tries: list[str] = [case] if case else []
+            for phrase in query_entities(core):
+                w = phrase.split()
+                tries += [phrase, " ".join(w[:3]), " ".join(w[:2])] if len(w) > 1 else [phrase] if len(phrase) > 4 else []
+            tries = list(dict.fromkeys([*year_titles(core), *tries]))[:6]
+            return (await self._existing([wiki_url(t) for t in tries], deadline))[:3] if deadline.remaining() > 4 else []
         q = (data or {}).get("query") or {}
         exists = {p["title"] for p in q.get("pages") or [] if not p.get("missing") and not p.get("invalid") and p.get("title")}
         renamed = {r["from"]: r["to"] for key in ("normalized", "redirects") for r in q.get(key) or []}

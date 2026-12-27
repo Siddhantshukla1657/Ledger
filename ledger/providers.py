@@ -10,6 +10,7 @@ They return addresses to read, never answers.
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import math
 import re
@@ -68,6 +69,7 @@ class NobelPrizes:
         self._cache: dict[str, list[dict[str, Any]]] = {}
         self._loading: dict[str, asyncio.Future[list[dict[str, Any]]]] = {}
         self._dir: Path | None = None
+        self.records: dict[str, str] = {}  # facts page address -> the same facts from the official list
 
     async def _laureates(self, category: str, deadline: Deadline) -> list[dict[str, Any]]:
         if category in self._cache:
@@ -146,12 +148,42 @@ class NobelPrizes:
         for person, prize in picked:
             facts = next((lk["href"] for lk in prize.get("links") or [] if "laureate facts" in (lk.get("class") or [])), "")
             wiki = (person.get("wikipedia") or {}).get("english") or ""
+            if facts:
+                self.records[facts] = record_html(person, prize)
             out += [u for u in ((facts, wiki) if len(picked) == 1 else (facts or wiki,)) if u]
         return out
 
 
 def _en(value: Any) -> str:
     return str((value or {}).get("en") or "") if isinstance(value, dict) else str(value or "")
+
+
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
+
+
+def record_html(person: dict[str, Any], prize: dict[str, Any]) -> str:
+    """A laureate's entry in the Nobel Prize organisation's own data service, laid out like their facts page."""
+    name = _en(person.get("knownName")) or _en(person.get("orgName")) or _en(person.get("fullName"))
+    cat = _en(prize.get("category"))
+    award = _en(prize.get("categoryFullName")) or ("The Nobel Peace Prize" if cat == "Peace" else f"The Nobel Prize in {cat}")
+
+    def life(event: dict[str, Any] | None) -> str:
+        place = (event or {}).get("place") or {}
+        where = _en(place.get("locationString")) or ", ".join(x for x in (_en(place.get("city")), _en(place.get("country"))) if x)
+        day = str((event or {}).get("date") or (event or {}).get("year") or "")
+        if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", day):
+            month = int(m[2])
+            day = f"{int(m[3])} {_MONTHS[month - 1]} {m[1]}" if 1 <= month <= 12 and int(m[3]) else m[1]
+        return ", ".join(x for x in (day, where) if x)
+
+    org = person.get("orgName") is not None
+    rows = [("Founded" if org else "Born", life(person.get("founded") if org else person.get("birth"))), ("Died", life(person.get("death"))),
+            ("Prize motivation", _en(prize.get("motivation")))]
+    esc = html.escape
+    title = f"{name} – Facts – {prize.get('awardYear')}"
+    lines = "".join(f"<p>{esc(k)}: {esc(v)}</p>" for k, v in rows if v)
+    return (f"<html><head><title>{esc(title)}</title></head><body><h1>{esc(name)}</h1><p>{esc(award)} {esc(str(prize.get('awardYear') or ''))}</p>{lines}"
+            "<p>Source: laureate record of the Nobel Prize data service (api.nobelprize.org).</p></body></html>")
 
 
 def pick_laureates(items: list[dict[str, Any]], query: str, cats: list[str]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
@@ -233,6 +265,7 @@ def pick_laureates(items: list[dict[str, Any]], query: str, cats: list[str]) -> 
 # ---------------------------------------------------------------- Wikidata relations
 
 _RELATIONS = [
+    (re.compile(r"\bwho\s+(?:first\s+)?(?:named|gave\s+it)\b|\bnamed\s+by\b|\bgave\s+it\s+(?:its|the|that)\b", re.I), ("P3938", "P138")),
     (NAMESAKE_RE, ("P138",)),
     (re.compile(r"\barchitects?\b|\bdesign", re.I), ("P84", "P287", "P170")),
     (re.compile(r"\bengineers?\b", re.I), ("P631", "P84", "P287")),
@@ -464,6 +497,67 @@ def vendor_price_pages(query: str) -> list[str]:
     if m := re.search(r"\bGoogle\s+(?:Cloud\s+)?([A-Z][\w-]*(?:\s+[A-Z][\w-]*)?)", query):
         out.append(f"https://cloud.google.com/{'-'.join(m.group(1).lower().split())}/pricing")
     return out
+
+
+# Language and protocol references with one published address per subject.
+_GIT_WORDS = {"reference", "documentation", "docs", "manual", "official", "config", "configuration", "repository", "version", "release", "branch", "worktrees"}
+
+
+def manual_pages(query: str) -> list[str]:
+    """The reference page a documentation question names: the Go specification, git-rebase, CSS Grid Level 2."""
+    if re.search(r"\breleas(?:e|es|ed)\b|\bdownload|\bhistory\b", query, re.I):
+        return []
+    if re.search(r"\bGo(?:lang)?\b.*\b(?:language\s+)?spec(?:ification)?\b", query):
+        return ["https://go.dev/ref/spec"]
+    if m := re.search(r"\bgit[\s-]+([a-z]+(?:-[a-z]+)*)\b", query):
+        if m.group(1) not in _GIT_WORDS:
+            return [f"https://git-scm.com/docs/git-{m.group(1)}"]
+    if re.search(r"\bDockerfile\b", query) and re.search(r"\b(?:reference|instruction|docs?|documentation|official)\b", query, re.I):
+        return ["https://docs.docker.com/reference/dockerfile/"]
+    if re.search(r"\bcgroups?\s*-?v2\b|\bcontrol\s+groups?\s+v(?:ersion\s+)?2\b", query, re.I) and re.search(r"\b(?:kernel|linux|docs?|documentation|admin)\b", query, re.I):
+        return ["https://docs.kernel.org/admin-guide/cgroup-v2.html"]
+    if m := re.search(r"\bCSS\s+((?:[A-Z][a-z]+\s+){1,3}?)(?:Layout\s+)?(?:Module\s+)?Level\s+(\d)\b", query):
+        return [f"https://www.w3.org/TR/css-{'-'.join(m.group(1).lower().split())}-{m.group(2)}/"]
+    return []
+
+
+async def ecma_chapter(fetcher: Fetcher, query: str, deadline: Deadline) -> list[str]:
+    """The chapter of the ECMAScript standard that defines what the question names."""
+    if not re.search(r"\b(?:ECMAScript|ECMA-?262|TC39)\b", query, re.I) or re.search(r"\bproposals?\b", query, re.I):
+        return []
+    base = "https://tc39.es/ecma262/multipage/"
+    res = await fetcher.get(base, deadline=deadline, allow_js=False)
+    names = {t.lower() for t in re.findall(r"[A-Za-z]\w*(?:\.\w+)+", query)}
+    want = {stem(t) for t in tokenize(query)} - {stem(w) for w in "tc39 ecmascript ecma official specification standard abstract operation language javascript".split()}
+    score: Counter[str] = Counter()
+    for href, text in re.findall(r"""<a\s[^>]*href=["']?([a-z][a-z0-9-]*\.html)(?:#[^"'\s>]*)?["']?[^>]*>(.*?)</a>""", res.body or "", re.S):
+        label = html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+        bare = re.sub(r"^[\d.A-Z]*\d[\d.]*\s+", "", label)
+        if re.sub(r"\s*\(.*$", "", bare).strip().lower() in names:
+            score[href] += 10
+        words = {stem(t) for t in tokenize(bare)}
+        if words and words <= want:
+            score[href] += 2 * len(words)
+    best = score.most_common(1)
+    return [base + best[0][0]] if best and best[0][1] >= 4 else []
+
+
+# NASA's crewed programmes and the article that lists their flights with what each one did.
+_PROGRAMMES = [
+    (re.compile(r"\bApollo\b"), "List_of_Apollo_missions"),
+    (re.compile(r"\bGemini\b"), "Project_Gemini"),
+    (re.compile(r"\bMercury\b"), "Project_Mercury"),
+    (re.compile(r"\bshuttle\b|\borbiters?\b|\bspacewalk", re.I), "List_of_Space_Shuttle_missions"),
+]
+_SPACEFLIGHT_RE = re.compile(r"\b(?:NASA|astronauts?|spacecraft|spacewalks?|orbiters?|crewed|lunar|space\s+shuttle|rendezvous)\b", re.I)
+_FLIGHT_NAMED_RE = re.compile(r"\b(?:Apollo|Gemini)\s+(?:\d+|[IVX]+)[A-Z]?\b|\bSTS-\d+|\bMercury-[A-Z]")
+
+
+def flight_lists(query: str) -> list[str]:
+    """Where to look when a question describes a flight ("first crewed lunar orbit") without naming it."""
+    if not _SPACEFLIGHT_RE.search(query) or _FLIGHT_NAMED_RE.search(query):
+        return []
+    return [f"https://en.wikipedia.org/wiki/{t}" for pat, t in _PROGRAMMES if pat.search(query)][:3]
 
 
 def same_page_key(url: str) -> str:
