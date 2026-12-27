@@ -6,11 +6,12 @@
 ![Node](https://img.shields.io/badge/node-22%2B-339933?style=flat-square)
 ![Tests](https://img.shields.io/badge/pytest-passing-106B45?style=flat-square)
 ![Benchmark](https://img.shields.io/badge/practice%20bench-54%2F55-106B45?style=flat-square)
+![Final](https://img.shields.io/badge/final%20bench-18%2F51-B45309?style=flat-square)
 ![Checker](https://img.shields.io/badge/checker-15%2F15%20passed-106B45?style=flat-square)
 ![Median tokens](https://img.shields.io/badge/median%20tokens-207-106B45?style=flat-square)
 ![LLM Dependency](https://img.shields.io/badge/LLM%20%2F%20paid%20API-none-5B6B80?style=flat-square)
 
-**Ledger** is a local, rule-based evidence engine implementing the `agent-search/1` HTTP contract for Hack the Flame 2.0. It solves 54 of the 55 practice tasks at a median of 207 tokens. Rather than generating prose answers or relying on external language models, Ledger discovers pages, strips hidden prompt-injection payloads, extracts structured blocks with content-derived identifiers, ranks them with BM25Okapi, and reports freshness, conflicts, and security warnings alongside every citation.
+**Ledger** is a local, rule-based evidence engine implementing the `agent-search/1` HTTP contract for Hack the Flame 2.0. It solved 54 of the 55 practice tasks at a median of 207 tokens, and 18 of the 51 unseen tasks in the final run (median 656). Rather than generating prose answers or relying on external language models, Ledger discovers pages, strips hidden prompt-injection payloads, extracts structured blocks with content-derived identifiers, ranks them with BM25Okapi, and reports freshness, conflicts, and security warnings alongside every citation.
 
 ## Demo
 
@@ -569,7 +570,7 @@ No. Every figure and sentence is read from its source page. Some routing was tun
 
 ### Does it work on questions outside the practice set?
 
-We wrote 29 extra questions about RFCs and PEPs, and 28 had the answer in the first slice. That covers technical documents only. For filings, court cases and general questions, our evidence is the practice set.
+We wrote 29 extra questions about RFCs and PEPs, and 28 had the answer in the first slice. The final run was a harder test: it solved 18 of 51 unseen tasks. We had tuned too closely to the practice set. The build in this repository (`round21`) was changed after that run, using what its log showed: questions asked for a particular reader, manuals and specifications, court dissents, renamed companies and flights described without a name. Those changes pass our offline tests but have not been scored by the benchmark.
 
 ### What happens when a website is down?
 
@@ -595,6 +596,7 @@ It is built to run locally on `127.0.0.1`. Before hosting it, set `LEDGER_ALLOW_
 
 ## Known Limits
 
+- **The final run solved 18 of 51 tasks.** Questions that need several steps, and choosing between trustworthy and copied pages, are still the weakest areas.
 - **One practice task is unsolved** (`B9-5`, AWS Lambda).
 - **Official-source routing is maintained by hand.** Questions outside the listed source families depend on general web search and are less certain.
 - **Live pages matter.** A site that is down and has never been read before cannot be answered from. A saved copy can be up to 7 days old.
