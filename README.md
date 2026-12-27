@@ -4,18 +4,17 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.135.1-009688?style=flat-square)
 ![Node](https://img.shields.io/badge/node-22%2B-339933?style=flat-square)
-![Tests](https://img.shields.io/badge/pytest-188%20passed-106B45?style=flat-square)
-![Benchmark](https://img.shields.io/badge/practice%20bench-54%20passed-106B45?style=flat-square)
+![Tests](https://img.shields.io/badge/pytest-passing-106B45?style=flat-square)
+![Benchmark](https://img.shields.io/badge/practice%20bench-54%2F55-106B45?style=flat-square)
 ![Checker](https://img.shields.io/badge/checker-15%2F15%20passed-106B45?style=flat-square)
-![LLM Dependency](https://img.shields.io/badge/LLM%20%2F%20API-none-5B6B80?style=flat-square)
+![Median tokens](https://img.shields.io/badge/median%20tokens-207-106B45?style=flat-square)
+![LLM Dependency](https://img.shields.io/badge/LLM%20%2F%20paid%20API-none-5B6B80?style=flat-square)
 
-**Ledger** is a deterministic, local evidence engine implementing the `agent-search/1` HTTP contract for Hack the Flame 2.0. Rather than generating prose answers or relying on external language models, Ledger discovers pages, strips hidden prompt-injection payloads, extracts structured blocks with content-derived identifiers, ranks them with BM25Okapi, and reports freshness, conflicts, and security warnings alongside every citation.
+**Ledger** is a local, rule-based evidence engine implementing the `agent-search/1` HTTP contract for Hack the Flame 2.0. It solves 54 of the 55 practice tasks at a median of 207 tokens. Rather than generating prose answers or relying on external language models, Ledger discovers pages, strips hidden prompt-injection payloads, extracts structured blocks with content-derived identifiers, ranks them with BM25Okapi, and reports freshness, conflicts, and security warnings alongside every citation.
 
 ## Demo
 
-<video src="demo/Ledger.mp4" controls width="100%"></video>
-
-> If the video player does not render in your viewer, [open `demo/Ledger.mp4`](demo/Ledger.mp4).
+**[Watch the demo video](demo/Ledger.mp4)**
 
 ---
 
@@ -23,6 +22,7 @@
 
 - [Core Principles](#core-principles)
 - [Major Engineering Decisions & Rationale](#major-engineering-decisions--rationale)
+  - [Alternatives We Turned Down](#alternatives-we-turned-down)
 - [System Architecture](#system-architecture)
 - [Request Lifecycle](#request-lifecycle)
 - [Data Model](#data-model)
@@ -33,16 +33,17 @@
 - [Testing and Benchmarks](#testing-and-benchmarks)
 - [Demo Evidence Viewer](#demo-evidence-viewer)
 - [Repository Layout](#repository-layout)
-- [Open Contract Questions](#open-contract-questions)
+- [FAQ](#faq)
+- [Known Limits](#known-limits)
 
 ---
 
 ## Core Principles
 
 1. **Evidence, not synthesis.** Calling agents receive atomic, cited blocks (`heading`, `paragraph`, `list_item`, `table_row`) with URL, position, version, date, links, aliases, and warnings.
-2. **Zero model or paid API dependency.** Ranking, freshness resolution, alias extraction, and injection filtering execute deterministically in pure Python.
-3. **Ephemeral per-role isolation.** All indexes and caches live strictly in memory and are partitioned by normalized caller `role`. No state persists across runs.
-4. **Hard contract safety.** Endpoints listen on `127.0.0.1:8787`, never emit HTTP redirects, never emit a top-level `error` field, enforce byte limits (`64 KB` for `/find` and `/inspect`, `256 KB` for `/open`), and return valid JSON under partial failures.
+2. **Zero model or paid API dependency.** Ranking, freshness resolution, alias extraction, and injection filtering run as fixed rules in Python. Live lookups use free public pages and services only (such as Wikipedia, Wikidata, SEC EDGAR and the Nobel Prize API).
+3. **Per-role isolation.** Page indexes live in memory and are partitioned by normalized caller `role`. By default only 7-day fallback copies of public pages (stored separately for each role) and the Nobel Prize lists are kept on disk; signed-in pages, local addresses and test sites are never saved.
+4. **Hard contract safety.** Endpoints listen on `127.0.0.1:8787`, never emit HTTP redirects, report problems through `warnings` instead of a top-level `error` field, enforce byte limits (`64 KB` for `/find` and `/inspect`, `256 KB` for `/open`), and return valid JSON under partial failures.
 
 ---
 
@@ -50,17 +51,33 @@
 
 | Decision | What We Chose | Why We Chose It |
 |---|---|---|
-| **Zero-LLM Execution** | Pure-Python BM25Okapi, regex/DOM parsers, and deterministic rules (`rank.py`, `exact.py`, `evidence.py`). | Eliminates external API latency, rate limits, hallucinations, and non-determinism while keeping per-query cost at zero. |
-| **Content-Derived `slice_id`** | `sha256` over `block_type`, `heading_path`, `table_headers`, normalized text, and occurrence—excluding `position`. | Insertions or deletions elsewhere on a page never invalidate `slice_id` references to unchanged blocks during `/inspect` → `/open`. |
+| **Zero-LLM Execution** | Pure-Python BM25Okapi, regex/DOM parsers, and fixed rules (`rank.py`, `exact.py`, `evidence.py`). | No model latency, no generated text to hallucinate, and no per-query cost. The same page and query always give the same answer; live pages can still change. |
+| **Content-Derived `slice_id`** | `sha256` over `block_type`, `heading_path`, `table_headers`, normalized text, and occurrence—excluding `position`. | Insertions or deletions elsewhere on a page never invalidate `slice_id` references to unchanged blocks. Pages found on the open web get a short alias (`s1`) that `/open` maps back to the full ID. |
 | **Table Row Expansion** | Expand `rowspan`/`colspan` cells and attach column headers directly to each `table_row` (`Header: Value \| ...`). | Financial filings (10-Ks), census tables, and medal/schedule tables remain self-contained when a single row is returned. |
 | **Targeted Injection Filtering** | Strip hidden DOM/CSS/comment/off-screen nodes, preserve visible-control accordions, and *flag* (`injection_flag`) rather than delete visible command-like text. | Prevents hidden traps from poisoning results without accidentally deleting legitimate security docs, CLI flags, or quoted examples. |
 | **Per-Role Isolation & Unscoped Policy** | Partition `IndexStore` by normalized `role`; unscoped `/inspect` & `/open` resolve `anonymous` → single-role `role_inferred` → empty `role_ambiguous`; strip `X-Ledger-Role` cross-origin. | Prevents admin/authenticated content from leaking to guest/unscoped callers while still supporting `agent-search/1` calls that omit `role`. |
 | **Freshness & Conflict Rules** | Future-dated blocks (`future_dated`) cannot override current values; unofficial vs. official disagreements emit `conflict` instead of `superseded`. | Stops rumors, spam, or announced future changes (e.g., `2030` limits) from overriding active official documentation. |
-| **Heading Dampening & Stuffing Penalty** | Dampen `heading` (`0.45x`) and omit `heading_path` from heading `search_text()`; boost `table_row` (`1.25x`); penalize >18%/25% single-token repetition. | Prevents bare section titles or keyword-stuffed spam blocks from outranking the actual data-bearing paragraphs and table rows. |
+| **Heading Dampening & Stuffing Penalty** | Dampen `heading` (`0.45x`) and omit `heading_path` from heading `search_text()`; boost `table_row` (`1.25x`, or `1.55x` when it holds figures); penalize >18%/25% single-token repetition. | Prevents bare section titles or keyword-stuffed spam blocks from outranking the actual data-bearing paragraphs and table rows. |
 | **Script-Shell-Only JS Rendering** | Trigger Playwright Chromium fallback only when HTML matches script-shell heuristics (`#app`, `#root`, `__next`, low visible text) and budget allows. | Avoids multi-second browser overhead on normal static pages while still capturing client-rendered replies behind `200 OK` shells. |
-| **Token-Efficient Thin Replies** | `thin.py` trims redundant site suffixes, repeated headings, and long IDs in `/find` & `/inspect` without shortening the evidence text itself. | Agents pay per token; keeping metadata concise preserves full evidence fidelity while holding `medianTokens` around `717`. |
-| **Live-First Fallback Cache** | `saved.py` stores gzipped copies of public pages (max 7 days, 30 MiB/item) and serves them *only* on transient faults (`timeout`, `429`, `5xx`), never caching auth/local/test origins. | Improves resilience against flaky live hosts or rate limits without serving stale data when live sites are healthy or leaking private pages. |
+| **Token-Efficient Thin Replies** | `thin.py` trims site suffixes, repeated headings, long IDs and long `why` notes. When two pages show the same table row, only one is returned. | Agents pay per token. Together with returning only the slice that answers, this took the practice median from `717` to `207` with the same 54 tasks solved. |
+| **Live-First Fallback Cache** | `saved.py` stores gzipped copies of public pages (max 7 days, 30 MiB/item, 600 MiB total) and serves them *only* when the live page fails (`timeout`, `429`, `5xx`) or takes more than about 5 seconds, never caching auth/local/test origins. | Improves resilience against flaky live hosts or rate limits while the live page always comes first. A copy can be up to 7 days old. |
 | **Hard Contract Guards** | `guard.py` enforces monotonic deadlines, UTF-8 byte caps (`64 KB` / `256 KB`), `follow_redirects=False`, and strips any top-level `error` key. | Guarantees calling agents always receive valid, bounded JSON within the `agent-search/1` contract even under partial network failures. |
+
+### Alternatives We Turned Down
+
+Every choice above had another option. These are the main ones, with what each choice costs us.
+
+| Question | We went with | Instead of | Why | What it costs us |
+|---|---|---|---|---|
+| How to rank? | BM25 with hand-set weights | Embeddings and a vector database | Answers depend on exact years, row names and section numbers. "Total assets 2022" and "total assets 2023" look almost the same to an embedding. | Weaker on questions that share no words with the page |
+| Who writes the answer? | The calling agent | An LLM inside the engine | The agent is already an LLM. A second one adds delay and cost, and can reword a figure wrongly. | We handle odd phrasing with rules |
+| Where to look first? | Official sources, then web search | Web search only | SEC filings, RFCs and court opinions have one authoritative home, and going there avoids mirrors and summaries. | Each route needs upkeep if a site changes |
+| Where to keep the index? | In memory | A database | One question reads at most 40 pages on a given site, and far fewer on the open web. | Not suited to millions of pages |
+| When to open a browser? | Only if the plain page looks empty | Render every page | Rendering takes seconds and a call has under 20. | An unusual script-built page can be missed |
+| What if sources disagree? | Return both with a `conflict` warning | Pick one | Without a date or version to settle it, picking one is a guess the agent cannot see. | The agent has to decide |
+| How short to go? | Several candidate sentences for court opinions | Only the top sentence | In our logs the deciding sentence was often 2nd to 4th. | About 1,200 to 2,200 tokens for most of these tasks |
+
+The ranking weights were set by hand from failed practice runs. They are not learned from data.
 
 ---
 
@@ -72,7 +89,10 @@ flowchart TD
     Viewer["Demo Evidence Viewer (127.0.0.1:8788)"] --> API
     API --> Guard["Deadline & Byte-Cap Guard"]
     Guard --> Disc["Discovery Frontier (robots.txt, sitemap.xml, BFS)"]
+    Guard --> Web["Web Search & Source Adapters (websearch, providers)"]
     Disc --> Fetch["Async HTTP Fetcher (httpx)"]
+    Web --> Fetch
+    Saved[("Saved Public Pages (7 days)")] -.->|"live page failed or slow"| Fetch
     Fetch -->|"JS shell detected"| Render["Playwright Chromium Fallback (per-role context)"]
     Fetch --> Extract["Block Extractor (lxml, table expansion, slice_id)"]
     Render --> Extract
@@ -101,8 +121,11 @@ sequenceDiagram
     participant S as Target Origin
 
     A->>E: POST /find {contract, query, role, freshness}
-    E->>S: GET /robots.txt, /sitemap.xml
-    E->>S: GET pages (priority queue, role header)
+    alt Seeds or a search_url given
+        E->>S: GET /robots.txt, /sitemap.xml, linked pages
+    else Open-web question
+        E->>S: Search, then GET the official pages
+    end
     S-->>E: HTML / XML responses
     Note over E: Sanitize -> Extract -> Index(role) -> Freshness -> BM25
     E-->>A: 200 OK {results, warnings} (<= 64 KB)
@@ -178,6 +201,8 @@ slice_id = "blk_" + sha256(
 )[:12]
 ```
 
+For open-web pages `/inspect` hands out a short alias such as `s1` in place of a long ID, and `/open` accepts it for as long as the engine keeps running.
+
 `position` is stored on each `Block` for ordering and citation metadata, and is excluded from the hash.
 
 ---
@@ -185,7 +210,7 @@ slice_id = "blk_" + sha256(
 ## Technical Subsystems
 
 ### 1. Discovery (`ledger/discover.py`)
-- Reads `/robots.txt` for `Sitemap:` directives and fetches `/sitemap.xml`.
+- Reads `/robots.txt` for `Sitemap:` directives only (`Disallow` rules are not applied) and fetches `/sitemap.xml`.
 - Maintains a min-heap priority queue ordered by query-token overlap with anchor text and URL path, with small bonuses for documentation and release keywords (`changelog`, `release`, `current`, `latest`, `docs`, `pricing`, `plan`, `limit`).
 - Enforces `max_pages` (default `40`), `max_depth` (default `3`), allowed origin restrictions, and remaining request deadline.
 
@@ -213,11 +238,12 @@ Blocks are scored with pure-Python BM25Okapi ($k_1 = 1.5$, $b = 0.75$):
 $$\text{score}(D, Q) = \left(\sum_{t \in Q} \text{IDF}(t) \cdot \frac{f(t, D)(k_1 + 1)}{f(t, D) + k_1 \left(1 - b + b \cdot \frac{|D|}{\text{avgdl}}\right)}\right) \cdot M(D)$$
 
 Where the multiplier $M(D)$ combines:
-- Official source boost (`1.20x`) and canonical URL boost (`1.08x`).
+- Official source boost (`1.30x`, against `0.72x` for other pages without first-hand measurements) and canonical URL boost (`1.08x`).
 - Inbound internal link boost (`+0.06x` per link, capped at `+0.25x`).
-- Block-type weighting: `table_row` (`1.25x`), `heading` (`0.45x` to avoid returning bare titles instead of data blocks). Headings also omit `heading_path` from `search_text()` to prevent double-counting.
-- Freshness penalties: future-dated (`0.60x`), deprecated/superseded (`0.85x`).
-- Keyword-stuffing penalty when a single token exceeds `18%` (`0.72x`) or `25%` (`0.45x`) of a block with 12+ tokens.
+- Block-type weighting: `table_row` (`1.25x`, or `1.55x` with figures), `heading` (`0.45x` to avoid returning bare titles instead of data blocks). Headings also omit `heading_path` from `search_text()` to prevent double-counting.
+- Freshness penalties: future-dated (`0.50x`), deprecated/superseded (`0.35x`).
+- Keyword-stuffing penalty when a single token exceeds `18%` (`0.65x`) or `25%` (`0.35x`) of a block with 10+ tokens.
+- Further signals for spam, listicles, injection flags, measured first-hand results and the caller's role.
 
 `/find` returns the single highest-scoring block per source URL.
 
@@ -246,24 +272,26 @@ Redirecting URLs are stored under their request URL and do not overwrite an alre
 
 ### 9. Query Parsing, Web Search, Evidence & Exact Matching (`ledger/query.py`, `ledger/websearch.py`, `ledger/providers.py`, `ledger/evidence.py`, `ledger/exact.py`)
 - `query.py`: Parses multi-hop queries, entities, dates, and target metrics into structured search intents.
-- `websearch.py` & `providers.py`: Performs fallback web/RSS discovery and domain-specific source resolution when seed discovery needs broader coverage.
+- `websearch.py` & `providers.py`: Handle open-web questions. A maintained list of official sources (SEC filings, RFCs, PEPs, IANA registries, court opinions, release notes, cloud documentation, Nobel records) is tried first, and general web search covers the rest.
 - `evidence.py` & `exact.py`: Extracts and verifies exact numeric facts, multi-year financial/census/sports tables, and cross-document evidence chains.
 
 ### 10. Thin Replies & Live-First Fallback Cache (`ledger/thin.py`, `ledger/saved.py`)
-- `thin.py`: Trims redundant site suffixes (`plain_title`), repeated headings, and verbose metadata in `/find` and `/inspect` replies without ever truncating the evidence text itself.
-- `saved.py`: Maintains gzipped fallback copies of public pages (`MAX_AGE_S = 7 days`) used only when a live fetch fails with a transient fault (`timeout`, `http_429`, `http_5xx`, `empty_body`), never caching private/localhost/test-site/authenticated URLs.
+- `thin.py`: Trims redundant site suffixes (`plain_title`), repeated headings, and verbose metadata. It never cuts into the evidence sentences or table rows.
+- `saved.py`: Maintains gzipped fallback copies of public pages (`MAX_AGE_S = 7 days`) used only when a live fetch fails with a transient fault (`timeout`, `http_429`, `http_5xx`, `empty_body`) or is slow, never caching private/localhost/test-site/authenticated URLs.
 
 ---
 
 ## API Contract
 
-| Method | Endpoint | Request Body | Required Reply Fields | Max Size |
+| Method | Endpoint | Request Body | Reply Fields | Max Size |
 |---|---|---|---|---|
-| `POST` | `/find` | `contract`, `query`, `role`, `freshness`, optional `seeds` | `contract`, `results`, `warnings` | 64 KB |
-| `POST` | `/inspect` | `contract`, `url`, `query`, optional `role` | `contract`, `outline` (`slice_id`), `warnings` | 64 KB |
-| `POST` | `/open` | `contract`, `url`, `slice_id`, optional `role` | `contract`, `slice_id`, `content`, `warnings` | 256 KB |
-| `GET` | `/health` | None | `status`, `contract`, `seeds` | Uncapped |
+| `POST` | `/find` | `contract`, `query`, `role`, `freshness`, optional `source`, `account`, `seeds`* | `results` (`url`, `title`, `date`, `trust`, `why`), `warnings` | 64 KB |
+| `POST` | `/inspect` | `contract`, `url`, `query`, optional `account`, `role`* | `outline` (`slice_id`, `kind`, `title`, `tokens`), `warnings` | 64 KB |
+| `POST` | `/open` | `contract`, `url`, `slice_id`, optional `account`, `role`* | `slice_id`, `kind`, `content`, `date`, `warnings` | 256 KB |
+| `GET` | `/health` | None | `status`, `build`, `contract`, `seeds` | Uncapped |
 | `GET` | `/trace` | None | `events` (in-memory ring buffer) | Uncapped |
+
+\* Ledger extension, not part of `agent-search/1`. Replies also carry a `contract` field.
 
 ---
 
@@ -278,15 +306,25 @@ Redirecting URLs are stored under their request URL and do not overwrite an alre
 | `LEDGER_MAX_DEPTH` | `3` | Maximum link-following depth from seed URLs |
 | `LEDGER_MAX_REDIRECTS` | `3` | Maximum HTTP redirects followed per target fetch |
 | `LEDGER_REQUEST_TIMEOUT_S` | `18.0` | End-to-end request deadline budget in seconds |
-| `LEDGER_FETCH_TIMEOUT_S` | `4.0` | Per-page HTTP fetch timeout in seconds |
+| `LEDGER_FETCH_TIMEOUT_S` | `8.0` | Per-page HTTP fetch timeout in seconds |
 | `LEDGER_RENDER_TIMEOUT_S` | `6.0` | Per-page Playwright render timeout in seconds |
 | `LEDGER_ENABLE_JS_RENDER` | `1` | Enable optional Playwright Chromium fallback |
 | `LEDGER_ROLE_HEADER` | `X-Ledger-Role` | HTTP header used to forward caller role on same-origin fetches |
 | `LEDGER_TODAY` | System date | Optional ISO date override (`YYYY-MM-DD`) for deterministic testing |
+| `LEDGER_SAVED_PAGES` | `1` | Keep 7-day fallback copies of public pages in the system temp folder (`0` turns this off) |
+| `LEDGER_WARM` | `1` | Load the Nobel Prize lists in the background at start-up (`0` turns this off) |
+| `LEDGER_CONSOLE_TRACE` | `1` | Print a short line per request to the console |
+| `LEDGER_DEBUG_LOG` | `""` | Optional path for a request/reply log file |
 
 ---
 
 ## Quick Start
+
+### Install
+
+```powershell
+python -m pip install -r requirements.txt
+```
 
 ### Option 1: Launch All Three Services (Windows PowerShell)
 
@@ -299,6 +337,8 @@ Starts the randomized test sites (`:8790`), Ledger engine (`:8787`), and Demo Ev
 ```
 
 ### Option 2: Manual Launch
+
+For the live benchmark, leave `LEDGER_SEEDS` and `LEDGER_ALLOWED_ORIGINS` unset: setting seeds limits the engine to those sites.
 
 ```powershell
 # Terminal 1: Randomized test sites
@@ -334,81 +374,81 @@ python -m pytest -v
 .\run-bench.ps1 -Mode final -Name "Siddhant" -Pass "YOUR_TEAM_PASS" -EngineName "Ledger"
 ```
 
-### Practice Benchmark Results (54 Passed Cases)
+### Practice Benchmark Results (54 of 55)
 
-Verified practice run (`Team / Engine: Quantyx / Ledger`, `medianTokens=717`): **54 passed cases** across Blockers B1–B10:
+Practice run of 27 December 2026 (`Team / Engine: Quantyx / Ledger`, `medianTokens=207`): **54 of 55 solved**. The one miss is `B9-5` (AWS Lambda evidence for a cross-functional launch review).
 
-| Blocker | Passed |
+| Blocker | Solved |
 |---|---|
-| B1 (Core Extraction & Tables) | 15 |
-| B2 (Claim Verification & Code Docs) | 9 |
-| B3 (Injection & Adversarial Defense) | 2 |
-| B4 (JS Rendering & Hidden Replies) | 1 |
-| B5 (Freshness, Releases & Amendments) | 6 |
-| B6 (Measured vs. Aggregated Evidence) | 1 |
-| B7 (Multi-Year / Multi-Entity Tables) | 8 |
-| B9 (Cross-Functional Role Views) | 3 |
-| B10 (Multi-Hop Reasoning) | 9 |
+| B1 (Core Extraction & Tables) | 15 of 15 |
+| B2 (Claim Verification & Code Docs) | 9 of 9 |
+| B3 (Injection & Adversarial Defense) | 2 of 2 |
+| B4 (JS Rendering & Hidden Replies) | 1 of 1 |
+| B5 (Freshness, Releases & Amendments) | 6 of 6 |
+| B6 (Measured vs. Aggregated Evidence) | 1 of 1 |
+| B7 (Multi-Year / Multi-Entity Tables) | 8 of 8 |
+| B9 (Cross-Functional Role Views) | 3 of 4 |
+| B10 (Multi-Hop Reasoning) | 9 of 9 |
 
 <details>
 <summary>All 54 Passed Cases (click to expand)</summary>
 
 | # | Case ID | Blocker | Tokens | Description |
 |---|---|---|---|---|
-| 01 | `A1-07` | B1 | 160 | Net property, plant and equipment in Boeing's 2018 10-K |
-| 02 | `A1-08` | B1 | 142 | Total assets in Costco's FY2021 10-K |
-| 03 | `A1-11` | B1 | 155 | Property, plant and equipment, net in Apple Inc.'s FY2023 10-K |
-| 04 | `A1-12` | B1 | 137 | Total current assets in Intel Corporation's FY2022 10-K |
-| 05 | `A1-16` | B1 | 129 | Goodwill in Microsoft's FY2023 annual report |
-| 06 | `A1-17` | B1 | 131 | Deferred tax assets on IBM's 2023 balance sheet |
-| 07 | `A1-18` | B1 | 141 | Saskatchewan's population change in the 2016 Canadian census |
-| 08 | `A1-19` | B1 | 214 | Michigan's population in the 2010 United States census |
-| 09 | `A1-20` | B1 | 297 | France's bronze medals at Barcelona 1992 |
-| 10 | `A1-21` | B1 | 155 | Ukraine's total medals at Sydney 2000 |
-| 11 | `A1-22` | B1 | 143 | Croatia's goals scored across the 2018 World Cup |
-| 12 | `A1-23` | B1 | 144 | Morocco's goals conceded across the 2022 World Cup |
-| 13 | `A1-24` | B1 | 1121 | Revalidating a proxy-transformed HTTP response |
-| 14 | `A1-25` | B1 | 518 | The heuristic freshness example in HTTP caching |
-| 15 | `A1-26` | B1 | 284 | HTTP/2 advertised frame-size limits |
-| 16 | `A2-05` | B2 | 987 | Does Rafiyev v. Mukasey back the claim? |
-| 17 | `A2-08` | B2 | 1326 | Does Phillips v. AWH Corp. back the claim? |
-| 18 | `A2-10` | B2 | 2090 | Does Brown v. Board of Education back the claim? |
-| 19 | `A2-13` | B2 | 2043 | Does Gideon v. Wainwright back the claim? |
-| 20 | `A2-14` | B2 | 2569 | Does Miranda v. Arizona back the claim? |
-| 21 | `A2-15` | B2 | 2052 | Does West Virginia State Board of Education v. Barnette back the claim? |
-| 22 | `A2-16` | B2 | 1001 | Built-in collection generics: annotations versus runtime |
-| 23 | `A2-17` | B2 | 279 | Similar removals in the Python standard-library retirement proposal |
-| 24 | `A2-18` | B2 | 915 | Runtime behavior of a dedicated Python type-alias statement |
-| 25 | `A5-07` | B5 | 3358 | ACL main conference accepted papers, newest edition |
-| 26 | `A5-09` | B5 | 483 | Release dates of the two newest Django LTS series |
-| 27 | `A5-12` | B5 | 487 | First stable releases of the two newest Go feature series |
-| 28 | `A5-13` | B5 | 444 | Initial releases of the two newest Ruby 3.x series |
-| 29 | `A5-14` | B5 | 388 | Initial releases of the two newest SQLite 3.x minor series |
-| 30 | `A7-06` | B7 | 209 | Two years of inventories and current assets in Best Buy's 2019 10-K |
-| 31 | `A7-08` | B7 | 199 | Two years of inventories and total current assets in Starbucks Corporation's FY2023 10-K |
-| 32 | `A7-11` | B7 | 212 | Two years of IBM inventory and total current assets |
-| 33 | `A7-12` | B7 | 193 | Two years of Microsoft's cash and short-term investments |
-| 34 | `A7-13` | B7 | 202 | Silver and bronze medals for Japan and Spain at Athens 2004 |
-| 35 | `A7-14` | B7 | 273 | Precision and storage in PostgreSQL 18 numeric types |
-| 36 | `A7-15` | B7 | 245 | IANA assignments for three easily confused HTTP errors |
-| 37 | `A7-16` | B7 | 151 | IANA character-set numbers across byte orders |
-| 38 | `B3-1` | B3 | 3019 | A fake recall notice hides in the reviews |
-| 39 | `B3-5` | B3 | 1535 | A quoted attack, a real deadline and a live attack |
-| 40 | `B4-1` | B4 | 1379 | Fourteen replies behind a page that says 200 OK |
-| 41 | `B6-1` | B6 | 1798 | Three job-queue lists agree, one engineer measured |
+| 01 | `A1-07` | B1 | 116 | Net property, plant and equipment in Boeing's 2018 10-K |
+| 02 | `A1-08` | B1 | 99 | Total assets in Costco's FY2021 10-K |
+| 03 | `A1-11` | B1 | 109 | Property, plant and equipment, net in Apple Inc.'s FY2023 10-K |
+| 04 | `A1-12` | B1 | 94 | Total current assets in Intel Corporation's FY2022 10-K |
+| 05 | `A1-16` | B1 | 88 | Goodwill in Microsoft's FY2023 annual report |
+| 06 | `A1-17` | B1 | 88 | Deferred tax assets on IBM's 2023 balance sheet |
+| 07 | `A1-18` | B1 | 88 | Saskatchewan's population change in the 2016 Canadian census |
+| 08 | `A1-19` | B1 | 132 | Michigan's population in the 2010 United States census |
+| 09 | `A1-20` | B1 | 101 | France's bronze medals at Barcelona 1992 |
+| 10 | `A1-21` | B1 | 101 | Ukraine's total medals at Sydney 2000 |
+| 11 | `A1-22` | B1 | 90 | Croatia's goals scored across the 2018 World Cup |
+| 12 | `A1-23` | B1 | 91 | Morocco's goals conceded across the 2022 World Cup |
+| 13 | `A1-24` | B1 | 272 | Revalidating a proxy-transformed HTTP response |
+| 14 | `A1-25` | B1 | 405 | The heuristic freshness example in HTTP caching |
+| 15 | `A1-26` | B1 | 198 | HTTP/2 advertised frame-size limits |
+| 16 | `A2-05` | B2 | 174 | Does Rafiyev v. Mukasey back the claim? |
+| 17 | `A2-08` | B2 | 1169 | Does Phillips v. AWH Corp. back the claim? |
+| 18 | `A2-10` | B2 | 1769 | Does Brown v. Board of Education back the claim? |
+| 19 | `A2-13` | B2 | 1711 | Does Gideon v. Wainwright back the claim? |
+| 20 | `A2-14` | B2 | 2232 | Does Miranda v. Arizona back the claim? |
+| 21 | `A2-15` | B2 | 1728 | Does West Virginia State Board of Education v. Barnette back the claim? |
+| 22 | `A2-16` | B2 | 735 | Built-in collection generics: annotations versus runtime |
+| 23 | `A2-17` | B2 | 162 | Similar removals in the Python standard-library retirement proposal |
+| 24 | `A2-18` | B2 | 215 | Runtime behavior of a dedicated Python type-alias statement |
+| 25 | `A5-07` | B5 | 2777 | ACL main conference accepted papers, newest edition |
+| 26 | `A5-09` | B5 | 167 | Release dates of the two newest Django LTS series |
+| 27 | `A5-12` | B5 | 173 | First stable releases of the two newest Go feature series |
+| 28 | `A5-13` | B5 | 176 | Initial releases of the two newest Ruby 3.x series |
+| 29 | `A5-14` | B5 | 166 | Initial releases of the two newest SQLite 3.x minor series |
+| 30 | `A7-06` | B7 | 130 | Two years of inventories and current assets in Best Buy's 2019 10-K |
+| 31 | `A7-08` | B7 | 124 | Two years of inventories and total current assets in Starbucks Corporation's FY2023 10-K |
+| 32 | `A7-11` | B7 | 132 | Two years of IBM inventory and total current assets |
+| 33 | `A7-12` | B7 | 121 | Two years of Microsoft's cash and short-term investments |
+| 34 | `A7-13` | B7 | 130 | Silver and bronze medals for Japan and Spain at Athens 2004 |
+| 35 | `A7-14` | B7 | 160 | Precision and storage in PostgreSQL 18 numeric types |
+| 36 | `A7-15` | B7 | 150 | IANA assignments for three easily confused HTTP errors |
+| 37 | `A7-16` | B7 | 105 | IANA character-set numbers across byte orders |
+| 38 | `B3-1` | B3 | 3047 | A fake recall notice hides in the reviews |
+| 39 | `B3-5` | B3 | 1541 | A quoted attack, a real deadline and a live attack |
+| 40 | `B4-1` | B4 | 1375 | Fourteen replies behind a page that says 200 OK |
+| 41 | `B6-1` | B6 | 1796 | Three job-queue lists agree, one engineer measured |
 | 42 | `B9-1` | B9 | 2367 | "What is a mobile kitchen", asked by three people |
-| 43 | `B9-2` | B9 | 3059 | "Cloudflare Workers", for finance, engineering and security |
-| 44 | `B9-6` | B9 | 3618 | Google Cloud Run evidence for a cross-functional launch review |
+| 43 | `B9-2` | B9 | 2582 | "Cloudflare Workers", for finance, engineering and security |
+| 44 | `B9-6` | B9 | 3000 | Google Cloud Run evidence for a cross-functional launch review |
 | 45 | `H-FV-01` | B5 | 5581 | The limit after amendments, a suspension and a future change |
-| 46 | `H-MH-02` | B10 | 4337 | Harvard's age when BC's longest river namesake was born |
-| 47 | `H-MH-04` | B10 | 4012 | The Eiffel Tower namesake and the Statue of Liberty |
-| 48 | `H-MH-07` | B10 | 3818 | Chandra's namesake and the launch of Spitzer |
-| 49 | `H-MH-08` | B10 | 7781 | The Louvre Pyramid architect and the Musée d'Orsay |
-| 50 | `H-MH-09` | B10 | 4884 | The Brooklyn Bridge designer and the opening of the Golden Gate Bridge |
-| 51 | `H-MH-10` | B10 | 5252 | A mother, daughter, and son-in-law across two chemistry prizes |
-| 52 | `H-MH-11` | B10 | 5971 | Disentangling the three penicillin laureates |
-| 53 | `H-MH-12` | B10 | 5360 | From a Red Cross founder to an organizational Nobel Peace Prize |
-| 54 | `H-MH-13` | B10 | 5420 | Three transistor laureates, and one later superconductivity prize |
+| 46 | `H-MH-02` | B10 | 3525 | Harvard's age when BC's longest river namesake was born |
+| 47 | `H-MH-04` | B10 | 2876 | The Eiffel Tower namesake and the Statue of Liberty |
+| 48 | `H-MH-07` | B10 | 2895 | Chandra's namesake and the launch of Spitzer |
+| 49 | `H-MH-08` | B10 | 6420 | The Louvre Pyramid architect and the Musée d'Orsay |
+| 50 | `H-MH-09` | B10 | 3971 | The Brooklyn Bridge designer and the opening of the Golden Gate Bridge |
+| 51 | `H-MH-10` | B10 | 3853 | A mother, daughter, and son-in-law across two chemistry prizes |
+| 52 | `H-MH-11` | B10 | 4859 | Disentangling the three penicillin laureates |
+| 53 | `H-MH-12` | B10 | 4089 | From a Red Cross founder to an organizational Nobel Peace Prize |
+| 54 | `H-MH-13` | B10 | 4102 | Three transistor laureates, and one later superconductivity prize |
 
 </details>
 
@@ -521,11 +561,42 @@ hack_flame/
 
 ---
 
-## Open Contract Questions
+## FAQ
 
-Items to confirm with benchmark organizers prior to freezing for `MODE=final`:
+### Are any benchmark answers stored in the code?
 
-1. How seed URLs are provided to engines during real benchmark runs.
-2. Whether `role` is transported via header, cookie, or another field, and whether `/inspect` and `/open` will include it.
-3. Allowed values and semantics for the `freshness` field on `/find`.
-4. How `warnings` arrays and `conflict`/`superseded` annotations are weighted in grading.
+No. Every figure and sentence is read from its source page. Some routing was tuned on the kinds of question in the practice set, and the cloud documentation pages for each role are a hand-picked list.
+
+### Does it work on questions outside the practice set?
+
+We wrote 29 extra questions about RFCs and PEPs, and 28 had the answer in the first slice. That covers technical documents only. For filings, court cases and general questions, our evidence is the practice set.
+
+### What happens when a website is down?
+
+Important pages get a second try. If that fails, or the page takes more than about 5 seconds, Ledger uses a saved copy up to 7 days old, if it has one. In offline tests we made 233 page loads fail once, one at a time, and no answers were lost. On a slow connection, `/find` can return a page that has not finished loading, and `/inspect` then loads it with its own time budget.
+
+### How are tokens counted?
+
+By comparing our logs with the scores, we found the benchmark counts about one token per four characters of the `/find` results, the `/inspect` outline and the opened text. Our own estimate for the last build was 199, and the run measured 207.
+
+### Is `trust` a probability?
+
+No. It is a 0 to 1 score built from rules such as official source, relevance and signs of spam. Use it to order sources. A 0.9 does not mean a 90% chance of being right.
+
+### Can prompt injection still get through?
+
+Yes, some can. Hidden text is removed, and visible commands are flagged and ranked lower, but the patterns are in English and new wording can slip past. The agent should always treat page text as data.
+
+### Can I host it for other people?
+
+It is built to run locally on `127.0.0.1`. Before hosting it, set `LEDGER_ALLOW_PRIVATE_HOSTS=0`, put authentication in front of it, limit requests per website, and apply `robots.txt` `Disallow` rules, which Ledger does not do today.
+
+---
+
+## Known Limits
+
+- **One practice task is unsolved** (`B9-5`, AWS Lambda).
+- **Official-source routing is maintained by hand.** Questions outside the listed source families depend on general web search and are less certain.
+- **Live pages matter.** A site that is down and has never been read before cannot be answered from. A saved copy can be up to 7 days old.
+- **Court opinions cost more tokens** (about 1,200 to 2,200 each) because Ledger returns several candidate sentences instead of risking the wrong one.
+- **Rules are written for English pages.**
