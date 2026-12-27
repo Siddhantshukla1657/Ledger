@@ -11,11 +11,18 @@
 
 **Ledger** is a deterministic, local evidence engine implementing the `agent-search/1` HTTP contract for Hack the Flame 2.0. Rather than generating prose answers or relying on external language models, Ledger discovers pages, strips hidden prompt-injection payloads, extracts structured blocks with content-derived identifiers, ranks them with BM25Okapi, and reports freshness, conflicts, and security warnings alongside every citation.
 
+## Demo
+
+<video src="demo/Ledger.mp4" controls width="100%"></video>
+
+> If the video player does not render in your viewer, [open `demo/Ledger.mp4`](demo/Ledger.mp4).
+
 ---
 
 ## Table of Contents
 
 - [Core Principles](#core-principles)
+- [Major Engineering Decisions & Rationale](#major-engineering-decisions--rationale)
 - [System Architecture](#system-architecture)
 - [Request Lifecycle](#request-lifecycle)
 - [Data Model](#data-model)
@@ -36,6 +43,24 @@
 2. **Zero model or paid API dependency.** Ranking, freshness resolution, alias extraction, and injection filtering execute deterministically in pure Python.
 3. **Ephemeral per-role isolation.** All indexes and caches live strictly in memory and are partitioned by normalized caller `role`. No state persists across runs.
 4. **Hard contract safety.** Endpoints listen on `127.0.0.1:8787`, never emit HTTP redirects, never emit a top-level `error` field, enforce byte limits (`64 KB` for `/find` and `/inspect`, `256 KB` for `/open`), and return valid JSON under partial failures.
+
+---
+
+## Major Engineering Decisions & Rationale
+
+| Decision | What We Chose | Why We Chose It |
+|---|---|---|
+| **Zero-LLM Execution** | Pure-Python BM25Okapi, regex/DOM parsers, and deterministic rules (`rank.py`, `exact.py`, `evidence.py`). | Eliminates external API latency, rate limits, hallucinations, and non-determinism while keeping per-query cost at zero. |
+| **Content-Derived `slice_id`** | `sha256` over `block_type`, `heading_path`, `table_headers`, normalized text, and occurrence—excluding `position`. | Insertions or deletions elsewhere on a page never invalidate `slice_id` references to unchanged blocks during `/inspect` → `/open`. |
+| **Table Row Expansion** | Expand `rowspan`/`colspan` cells and attach column headers directly to each `table_row` (`Header: Value \| ...`). | Financial filings (10-Ks), census tables, and medal/schedule tables remain self-contained when a single row is returned. |
+| **Targeted Injection Filtering** | Strip hidden DOM/CSS/comment/off-screen nodes, preserve visible-control accordions, and *flag* (`injection_flag`) rather than delete visible command-like text. | Prevents hidden traps from poisoning results without accidentally deleting legitimate security docs, CLI flags, or quoted examples. |
+| **Per-Role Isolation & Unscoped Policy** | Partition `IndexStore` by normalized `role`; unscoped `/inspect` & `/open` resolve `anonymous` → single-role `role_inferred` → empty `role_ambiguous`; strip `X-Ledger-Role` cross-origin. | Prevents admin/authenticated content from leaking to guest/unscoped callers while still supporting `agent-search/1` calls that omit `role`. |
+| **Freshness & Conflict Rules** | Future-dated blocks (`future_dated`) cannot override current values; unofficial vs. official disagreements emit `conflict` instead of `superseded`. | Stops rumors, spam, or announced future changes (e.g., `2030` limits) from overriding active official documentation. |
+| **Heading Dampening & Stuffing Penalty** | Dampen `heading` (`0.45x`) and omit `heading_path` from heading `search_text()`; boost `table_row` (`1.25x`); penalize >18%/25% single-token repetition. | Prevents bare section titles or keyword-stuffed spam blocks from outranking the actual data-bearing paragraphs and table rows. |
+| **Script-Shell-Only JS Rendering** | Trigger Playwright Chromium fallback only when HTML matches script-shell heuristics (`#app`, `#root`, `__next`, low visible text) and budget allows. | Avoids multi-second browser overhead on normal static pages while still capturing client-rendered replies behind `200 OK` shells. |
+| **Token-Efficient Thin Replies** | `thin.py` trims redundant site suffixes, repeated headings, and long IDs in `/find` & `/inspect` without shortening the evidence text itself. | Agents pay per token; keeping metadata concise preserves full evidence fidelity while holding `medianTokens` around `717`. |
+| **Live-First Fallback Cache** | `saved.py` stores gzipped copies of public pages (max 7 days, 30 MiB/item) and serves them *only* on transient faults (`timeout`, `429`, `5xx`), never caching auth/local/test origins. | Improves resilience against flaky live hosts or rate limits without serving stale data when live sites are healthy or leaking private pages. |
+| **Hard Contract Guards** | `guard.py` enforces monotonic deadlines, UTF-8 byte caps (`64 KB` / `256 KB`), `follow_redirects=False`, and strips any top-level `error` key. | Guarantees calling agents always receive valid, bounded JSON within the `agent-search/1` contract even under partial network failures. |
 
 ---
 
@@ -223,6 +248,10 @@ Redirecting URLs are stored under their request URL and do not overwrite an alre
 - `query.py`: Parses multi-hop queries, entities, dates, and target metrics into structured search intents.
 - `websearch.py` & `providers.py`: Performs fallback web/RSS discovery and domain-specific source resolution when seed discovery needs broader coverage.
 - `evidence.py` & `exact.py`: Extracts and verifies exact numeric facts, multi-year financial/census/sports tables, and cross-document evidence chains.
+
+### 10. Thin Replies & Live-First Fallback Cache (`ledger/thin.py`, `ledger/saved.py`)
+- `thin.py`: Trims redundant site suffixes (`plain_title`), repeated headings, and verbose metadata in `/find` and `/inspect` replies without ever truncating the evidence text itself.
+- `saved.py`: Maintains gzipped fallback copies of public pages (`MAX_AGE_S = 7 days`) used only when a live fetch fails with a transient fault (`timeout`, `http_429`, `http_5xx`, `empty_body`), never caching private/localhost/test-site/authenticated URLs.
 
 ---
 
@@ -455,6 +484,8 @@ hack_flame/
 │   ├── query.py               # Query parsing and multi-hop decomposition
 │   ├── rank.py                # Pure-Python BM25Okapi ranker
 │   ├── safety.py              # Hidden-text removal and injection flagging
+│   ├── saved.py               # Live-first gzipped fallback cache for public pages
+│   ├── thin.py                # Token-efficient reply trimming (preserves evidence)
 │   ├── trace.py               # Bounded in-memory trace buffer
 │   └── websearch.py           # Fallback web search and RSS/link discovery
 ├── testsites/
@@ -466,20 +497,26 @@ hack_flame/
 │   ├── app.js                 # Live replay and offline fallback (textContent only)
 │   ├── recording.json         # Backup demo trace
 │   └── server.py              # Static server + engine proxy (:8788)
+├── demo/
+│   └── Ledger.mp4             # Walkthrough demo video
 ├── tests/
 │   ├── harsh_benchmark.py     # Extended local benchmark scenarios
 │   ├── live_check.py          # Live endpoint smoke check
 │   ├── test_last_thirteen.py  # Targeted benchmark regression tests
 │   ├── test_ledger.py         # Core unit and contract tests
 │   ├── test_multihop.py       # Multi-hop reasoning tests
+│   ├── test_nobel_service.py  # Nobel multi-hop provider tests
 │   ├── test_order.py          # Ordering and ranking tests
+│   ├── test_page_retry.py     # Page fetch retry tests
 │   ├── test_practice_flow.py  # End-to-end practice flow tests
 │   ├── test_precision.py      # Precision table and metric tests
 │   ├── test_reference_docs.py # Reference doc extraction tests
 │   ├── test_regressions.py    # Regression test suite
 │   ├── test_roles_hard.py     # Role isolation edge-case tests
-│   └── test_section_one.py    # Section 1 benchmark tests
-└── docs/                      # PRD, architecture, design, features, phases, run-benchmark.sh
+│   ├── test_saved_pages.py    # Fallback cache tests
+│   ├── test_section_one.py    # Section 1 benchmark tests
+│   └── test_thin_replies.py   # Thin reply formatting tests
+└── docs/                      # product.md, prd.md, architecture.md, design.md, feature.md, phases.md, run-benchmark.sh
 ```
 
 ---
