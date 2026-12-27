@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import Settings, _origin_of
 from .discover import DiscoveryFrontier, link_priority, normalize_url, _tokenize
 from .evidence import build_outline, event_sentence, in_figures, key_statements, is_person, key_fact, lean_outline, open_evidence, role_must, title_date
-from .exact import cited_topic, covers_year, is_opinion, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
+from .exact import cited_topic, covers_year, is_opinion, plain_holding, ExactRows, deciding_sentences, exact_rows, render_rows, render_sentences
 from .extract import extract_json_document, extract_page, extract_pdf
 from .fetch import AccountCreds, Fetcher, normalize_role
 from .fresh import analyze_freshness, extract_date
@@ -38,6 +38,8 @@ from .models import Block, PageRecord, WarningItem, _normalize_iso_date, _trim_w
 from .providers import BIO_RE, NAMESAKE_RE, ROLE_PAGE_RE, role_class, same_page_key
 from .query import plan_query
 from .rank import compute_trust, on_topic_pages, rank_best_per_source, role_searches, sibling_urls, stem, tokenize
+from . import thin
+from .saved import SavedPages
 from .trace import TraceEvent, TraceLog
 from .websearch import WebDiscoverer, _CITE_RE
 
@@ -117,6 +119,9 @@ def _write_debug_log(endpoint: str, req_raw: Any, resp: dict[str, Any]) -> None:
             fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+BUILD = "round18"  # shown by /health, so you can see which version is running
 
 
 class FreshnessSpec(BaseModel):
@@ -434,6 +439,7 @@ class LedgerEngine:
         self._web_seen: set[str] = set()  # pages the open-web search returned
         self._also: set[tuple[str, str]] = set()  # (page, query) pairs that were not the first result
         self._late: set[asyncio.Future[Any]] = set()
+        self._ids = thin.ShortIds()
 
     async def _fetch_and_index(
         self,
@@ -571,6 +577,7 @@ class LedgerEngine:
 
         hops_left = 0 if (not used_web_search or self.web_discoverer.keeps_order(query, role)) else 2
         hop_urls: set[str] = set()
+        missed: dict[str, str] = {}  # pages lost to a passing fault, not to a wrong address
         if seeds:
 
             while heap and fetched_count < max_pages_budget and (deadline.remaining() > 0.4 or fetched_count == 0):
@@ -610,6 +617,8 @@ class LedgerEngine:
                     fetched_count += 1
                     if skip_warn is not None:
                         failed_urls.add(normalize_url(cur_url))
+                        if re.search(r"\((?:timeout|http_error|deadline|empty_body|http_429|http_5\d\d)\)", skip_warn.detail):
+                            missed[normalize_url(cur_url)] = cur_url
                         if skip_warn.kind == "login_required":
                             if cur_url not in login_warn_urls:
                                 login_warn_urls.add(cur_url)
@@ -689,6 +698,21 @@ class LedgerEngine:
                         detail=f"{skipped_count} page(s) skipped. Showing the best evidence found.",
                     )
                 )
+
+            if used_web_search and missed and deadline.remaining() > 6.0:
+                # A page that did not answer once is asked again when the question names it, or when it was the best find.
+                key_pages = [normalize_url(u) for u in [*self.web_discoverer.people(query), *self.web_discoverer.anchors(query)[:2], *seeds[:4]]]
+                again = [missed[u] for u in dict.fromkeys(key_pages) if u in missed][:4]
+                if again:
+                    jobs = [asyncio.ensure_future(self._fetch_and_index(u, role, index_role, deadline, account=acct)) for u in again]
+                    await asyncio.wait(jobs, timeout=max(0.5, deadline.remaining() - 3.0))
+                    for u, job in zip(again, jobs):
+                        if job.done() and not job.cancelled() and job.exception() is None:
+                            if job.result()[0] is not None:
+                                task_pages[normalize_url(job.result()[0].url)] = job.result()[0]
+                                failed_urls.discard(normalize_url(u))
+                        else:
+                            job.cancel()
 
         role_idx.refresh_inbound_counts()
         pages = list(task_pages.values()) if task_pages else []
@@ -819,6 +843,9 @@ class LedgerEngine:
                             break
             # A view EDGAR generates from the same filing adds nothing to the filing itself.
             keep = keep[:1] + [u for u in keep[1:] if not (re.search(r"/R\d+\.htm$", u) and u.rsplit("/", 1)[0] == keep[0].rsplit("/", 1)[0])]
+            if len(keep) > 1 and all("wikipedia.org" in u for u in keep):
+                keep.sort(key=lambda u: -thin.title_fit(by_url[u].title, query))  # the page the question names
+            keep = keep[:1]  # a second page with the same figures only repeats the answer
             ranked = [(exact[u].blocks[0], by_url[u], float(len(keep) - i)) for i, u in enumerate(keep)]
         max_age_days = _extract_max_age_days(req.freshness)
         cutoff: date | None = None
@@ -872,7 +899,11 @@ class LedgerEngine:
             elif used_web_search and (must := key_statements(page, role)):
                 slim["why"] = _trim_why(in_figures(must[0][1]) if role_class(role) == "finance" else " ".join(t for _, t in must) if role_class(role) == "security" else must[0][1], 300)
             if used_web_search and re.match(r"\s*(?:RFC|PEP)\s+\d+\b", page.title or ""):
-                slim["why"] = _trim_why(slim["why"], 160)  # the section itself is the first slice
+                slim["why"] = _trim_why(slim["why"], thin.WHY_CHARS)  # the section itself is the first slice
+                slim["title"] = thin.plain_title(slim["title"], (b.text for b in page.blocks if b.block_type == "heading"))
+            elif used_web_search and (page.url in exact or self.web_discoverer.is_release(page.url) or (cited_topic(query) and is_opinion(page) and plain_holding(page, query, deciding_sentences(page, query)))):
+                slim["why"] = _trim_why(slim["why"], thin.WHY_CHARS)
+                slim["title"] = thin.plain_title(slim["title"], (b.text for b in page.blocks if b.block_type == "heading"))
             if results:
                 if used_web_search and not re.search(r"\b(?:nobel|laureates?|architects?|design\w*)\b", query, re.I):
                     self._also.add((normalize_url(page.url), " ".join(query.split())))
@@ -984,7 +1015,7 @@ class LedgerEngine:
             warnings.append(WarningItem(kind="unverified_notice", detail="User reviews on this page contain an unverified notice; it is not official."))
         outline = build_outline(page, req.query or "", slice_content, role=hint, official_release=self.web_discoverer.is_release(page.url), brief=(normalize_url(page.url), " ".join((req.query or "").split())) in self._also)[: self.settings.max_outline_items]
         if normalize_url(page.url) in self._web_seen and req.query:
-            outline = lean_outline(outline)
+            outline = [{**o, "slice_id": self._short_id(req.url, page.url, o["slice_id"]), "title": thin.outline_title(o["title"])} for o in lean_outline(outline)]
             warnings = [w for w in warnings if w.kind != "hidden_removed"]
 
         payload = {
@@ -1011,7 +1042,17 @@ class LedgerEngine:
         )
         return payload
 
+    def _short_id(self, asked: str, url: str, slice_id: str) -> str:
+        short = self._ids.give(normalize_url(asked), slice_id)
+        self._ids.alias(normalize_url(url), short, slice_id)
+        return short
+
     async def open_slice(self, req: OpenRequest) -> dict[str, Any]:
+        full = self._ids.full(normalize_url(req.url), req.slice_id)
+        payload = await self._open_slice(req.model_copy(update={"slice_id": full}))
+        return {**payload, "slice_id": req.slice_id}  # the id as the agent sent it
+
+    async def _open_slice(self, req: OpenRequest) -> dict[str, Any]:
         deadline = Deadline(self.settings.request_timeout_s)
         acct = AccountCreds.from_raw(req.account)
         explicit_role = req.role or (
@@ -1035,6 +1076,8 @@ class LedgerEngine:
         digest = open_evidence(page, req.slice_id, self._last_query.get(normalize_url(page.url), ""))
         if digest is not None:
             blocks, text = digest
+            if normalize_url(page.url) in self._web_seen and (thin.is_lookup(req.slice_id) or self.web_discoverer.is_release(page.url)):
+                text = thin.content(text, page.title)
             for b in blocks:
                 warnings = [*warnings, *b.warnings]
             payload = {
@@ -1103,8 +1146,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         warm = None
+        folder = Path(tempfile.gettempdir()) / "ledger-cache"
+        if os.environ.get("LEDGER_SAVED_PAGES", "1") != "0":
+            engine.fetcher.saved = SavedPages(folder)
+            await asyncio.to_thread(engine.fetcher.saved.prune)
         if os.environ.get("LEDGER_WARM", "1") != "0":
-            warm = asyncio.ensure_future(engine.web_discoverer.warm(Path(tempfile.gettempdir()) / "ledger-cache"))
+            warm = asyncio.ensure_future(engine.web_discoverer.warm(folder))
         yield
         if warm:
             warm.cancel()
@@ -1115,7 +1162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "contract": CONTRACT, "seeds": engine.settings.seeds}
+        return {"status": "ok", "build": BUILD, "contract": CONTRACT, "seeds": engine.settings.seeds}
 
     @app.get("/trace")
     async def get_trace() -> dict[str, Any]:

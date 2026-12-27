@@ -759,7 +759,9 @@ class WebDiscoverer:
     async def year_pages(self, query: str, deadline: Deadline) -> list[str]:
         """Second try for "2004 ... medal table" when nothing read so far is about that year."""
         core = plan_query(query).core
-        guesses = [wiki_url(t) for t in year_titles(core)[:4]]
+        # "2018 FIFA World Cup final standings": the event as written comes before shortened guesses.
+        whole = re.search(r"\b(?:1[89]|20)\d{2}(?:\s+[A-Z][\w'’-]+){2,4}", core)
+        guesses = [wiki_url(t) for t in dict.fromkeys(([whole.group(0)] if whole else []) + year_titles(core))][:4]
         found = interleave([await self._wiki_titles(core, deadline), await self._existing(guesses, deadline)])
         year = re.search(r"\b(?:1[89]|20)\d{2}\b", core)
         return [u for u in found if year and year.group(0) in unquote(u)][:3]

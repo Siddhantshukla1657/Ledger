@@ -238,6 +238,10 @@ def exact_rows(page: PageRecord, query: str) -> ExactRows | None:
             # Several lines of a statement are read side by side with the comparison year printed next to them.
             years = [i for i, h in enumerate(first.col_headers) if _YEAR_RE.search(h) and i < len(first.cells) and _NUM_RE.search(first.cells[i])]
             cols = years if cols[0] in years and len(years) == 2 else cols
+        if not cols and not plan.statement and all(set(_stems(r[0].cells[r[3]])) <= set(_stems(page.title or "")) for r in kept if r[3] < len(r[0].cells)):
+            # "FIFA World Cup finals | 1998 2006 2018" at the foot of a page on a World Cup:
+            # the row is named like the page itself, and no column is the one asked for.
+            continue
         score += 2.5 if cols else 0.0
         if not plan.statement:
             # A group table repeats a team with its group-stage figures only.
@@ -492,7 +496,8 @@ def plain_holding(page: PageRecord, query: str, picks: list[tuple[Block, int]]) 
     first = split_sentences(b.text)[i]
     if not _HOLD_RE.search(first) or len(want & set(_stems(first))) < 0.8 * len(want):
         return []
-    return [(x, j) for x, j in picks[:3] if x is b and i <= j <= i + 2]
+    # "See Coleman v. Thompson, 501 U.S. 722" sends the reader elsewhere; it decides nothing.
+    return [(x, j) for x, j in picks[:3] if x is b and i <= j <= i + 2 and not (j > i and re.match(r"(?:See|Cf\.|Accord|Id\.)[\s,]", split_sentences(x.text)[j]))]
 
 
 def sentences_id(picks: list[tuple[Block, int]]) -> str:

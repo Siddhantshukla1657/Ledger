@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import ipaddress
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,9 @@ from lxml import html as lxml_html
 
 from .config import Settings
 from .guard import Deadline
+from .saved import FRESH_S, PASSING_FAULT, SavedPages, may_save
+
+SLOW_PAGE_S = 5.0  # how long to wait for a live page when a saved copy exists
 
 _SCRIPT_SHELL_RE = re.compile(
     r'id=["\'](?:app|root|__next|__nuxt)["\']\s*>\s*</|data-js-render|window\.__INITIAL_STATE__',
@@ -177,6 +181,8 @@ class Fetcher:
         self.settings = settings
         self._client: httpx.AsyncClient | None = None
         self._inflight: dict[tuple[str, str, str], asyncio.Task[FetchResult]] = {}
+        self.saved: SavedPages | None = None  # set when the engine runs as a service
+        self._saving: set[asyncio.Future[Any]] = set()
         self._session_cookies: dict[tuple[str, str], dict[str, str]] = {}
         self._logged_in: set[tuple[str, str]] = set()
         self._pw: Any = None
@@ -313,12 +319,42 @@ class Fetcher:
         if existing is not None:
             return await asyncio.shield(existing)
 
-        task = asyncio.create_task(self._fetch_impl(url, norm_role, deadline, allow_js, account))
+        task = asyncio.create_task(self._fetch_or_saved(url, norm_role, deadline, allow_js, account))
         self._inflight[key] = task
         try:
             return await task
         finally:
             self._inflight.pop(key, None)
+
+    async def _fetch_or_saved(self, url: str, role: str, deadline: Deadline | None, allow_js: bool, account: AccountCreds | None) -> FetchResult:
+        """The live page; a saved copy only when the site fails or keeps us waiting."""
+        if self.saved is None or (account and account.has_auth()) or not may_save(url):
+            return await self._fetch_impl(url, role, deadline, allow_js, account)
+        live = asyncio.ensure_future(self._live_and_save(url, role, deadline, allow_js))
+        self._saving.add(live)
+        live.add_done_callback(self._saving.discard)
+        have = self.saved.age(url, role) is not None
+        patience = min(SLOW_PAGE_S, max(0.3, deadline.remaining() * 0.4)) if have and deadline else SLOW_PAGE_S if have else None
+        await asyncio.wait({live}, timeout=patience)
+        res = live.result() if live.done() and not live.cancelled() and live.exception() is None else None
+        if res is not None and not PASSING_FAULT.match(res.error_reason or ""):
+            return res
+        if have and (kept := await asyncio.to_thread(self.saved.load, url, role)):
+            why = "slow" if res is None else res.error_reason
+            print(f"[saved copy] {urlparse(url).netloc}{urlparse(url).path[:80]} ({why})", file=sys.stderr, flush=True)
+            return FetchResult(**kept)
+        return res if res is not None else await live
+
+    async def _live_and_save(self, url: str, role: str, deadline: Deadline | None, allow_js: bool) -> FetchResult:
+        res = await self._fetch_impl(url, role, deadline, allow_js, None)
+        cut = deadline is not None and deadline.remaining() < 1.0  # the end of the page may be missing
+        if self.saved and res.status_code == 200 and not res.error_reason and not res.login_required and not cut and not res.body.startswith('{"error"'):
+            age = self.saved.age(url, role)
+            if age is None or age > FRESH_S:
+                job = asyncio.ensure_future(asyncio.to_thread(self.saved.save, url, role, res.final_url, res.status_code, res.content_type, res.body, res.raw_bytes, res.rendered_with_js))
+                self._saving.add(job)
+                job.add_done_callback(self._saving.discard)
+        return res
 
     async def _fetch_impl(
         self,
